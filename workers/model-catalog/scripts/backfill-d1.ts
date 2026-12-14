@@ -10,7 +10,7 @@
  *   bun workers/model-catalog/scripts/backfill-d1.ts
  */
 import { execFileSync } from 'node:child_process';
-import { unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -24,17 +24,21 @@ import {
   isVerifiedGgufModel,
   ModelScopeHttpError,
   normalizeModel,
+  shardGroupKey,
   type ModelScopeSearchTask,
 } from '../src/modelScope.ts';
 import { computeDeviceFit } from '../src/deviceFit.ts';
 import type { CatalogModel, ModelScopeModel } from '../src/types.ts';
 
 const PAGE_SIZE = 50;
-const BATCH_SIZE = Number(process.env.BACKFILL_BATCH_SIZE || 20);
-const CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.BACKFILL_CONCURRENCY || 4)));
-const MAX_MODELS = Number(process.env.BACKFILL_MAX_MODELS || 600);
-const PAGE_SLEEP_MS = Number(process.env.BACKFILL_PAGE_SLEEP_MS || 400);
+const BATCH_SIZE = Number(process.env.BACKFILL_BATCH_SIZE || 15);
+const CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.BACKFILL_CONCURRENCY || 5)));
+const MAX_MODELS = Number(process.env.BACKFILL_MAX_MODELS || 400);
+const PAGE_SLEEP_MS = Number(process.env.BACKFILL_PAGE_SLEEP_MS || 300);
 const DRY_RUN = process.env.BACKFILL_DRY_RUN === '1';
+const CACHE_FILE = process.env.BACKFILL_CACHE_FILE || '';
+const FROM_CACHE = process.env.BACKFILL_FROM_CACHE === '1';
+const MAX_MODEL_JSON_BYTES = 70_000; // Cloudflare D1 caps a single SQL statement at 100 KB.
 const CONFIG_PATH = path.resolve(import.meta.dirname, '../wrangler.jsonc');
 const WRANGLER = process.env.BACKFILL_WRANGLER || 'wrangler';
 const MODELSCOPE_TOKENS = (process.env.MODELSCOPE_TOKEN ?? '')
@@ -132,10 +136,36 @@ function repoIdOf(model: ModelScopeModel): string | null {
   return raw && raw.includes('/') ? raw : null;
 }
 
+function compactFilesForD1(model: CatalogModel): CatalogModel {
+  if (!model.files?.length) return model;
+  if (Buffer.byteLength(JSON.stringify(model)) <= MAX_MODEL_JSON_BYTES) return model;
+  const recommended = model.files.find((file) => file.isRecommended);
+  const recGroup = recommended ? shardGroupKey(recommended.path) : null;
+  const essential = new Set<string>();
+  for (const file of model.files) {
+    if (file.isRecommended || file.path === model.mmprojFilePath) essential.add(file.path);
+    if (recGroup && shardGroupKey(file.path) === recGroup) essential.add(file.path);
+  }
+  const kept = model.files.filter((file) => essential.has(file.path));
+  // Add remaining mmproj and non-sharded variants while staying under D1's 100 KB statement cap.
+  const extras = model.files.filter(
+    (file) => !essential.has(file.path) && (file.kind === 'mmproj' || !shardGroupKey(file.path)),
+  );
+  for (const file of extras) {
+    kept.push(file);
+    if (Buffer.byteLength(JSON.stringify({ ...model, files: kept })) > MAX_MODEL_JSON_BYTES) {
+      kept.pop();
+      break;
+    }
+  }
+  return { ...model, files: kept };
+}
+
 export function buildUpsertBatchSql(models: CatalogModel[]): string {
   const now = new Date().toISOString();
   const statements: string[] = [];
-  for (const model of models) {
+  for (const rawModel of models) {
+    const model = compactFilesForD1(rawModel);
     const deviceFit = computeDeviceFit(model);
     const parameterCount =
       typeof model.parameterCount === 'number' && Number.isFinite(model.parameterCount)
@@ -221,86 +251,142 @@ async function hydrateCandidate(
   });
 }
 
+function readFreshPinnedRepoIds(): Set<string> {
+  const cutoff = new Date(Date.now() - 12 * 60 * 60 * 1000).toISOString();
+  try {
+    const raw = execFileSync(
+      WRANGLER,
+      [
+        'd1',
+        'execute',
+        'zhiyuan-model-catalog',
+        '--remote',
+        '--config',
+        CONFIG_PATH,
+        '--command',
+        `SELECT repo_id FROM models WHERE updated_at >= '${cutoff}' AND length(COALESCE(json_extract(model_json, '$.runtime.revision'), '')) = 40;`,
+        '--json',
+      ],
+      { encoding: 'utf8', maxBuffer: 16 * 1024 * 1024, timeout: 60_000 },
+    );
+    const [res] = JSON.parse(raw) as Array<{ results?: Array<{ repo_id: string }> }>;
+    return new Set((res?.results ?? []).map((r) => r.repo_id.toLowerCase()));
+  } catch {
+    return new Set();
+  }
+}
+
 async function main(): Promise<void> {
-  const candidates = new Map<string, { repoId: string; summary?: ModelScopeModel }>();
-  for (const seed of CURATED_FLAGSHIP_SEEDS) {
-    candidates.set(seed.toLowerCase(), { repoId: seed });
-  }
-
-  let reqCount = 0;
-  for (const query of FAMILY_QUERIES) {
-    for (const task of ['unfiltered', 'all'] as const) {
-      const models = await fetchListingPage(query, 1, 25, task, reqCount++);
-      for (const raw of models) {
-        const repoId = repoIdOf(raw);
-        if (!repoId || isSpeculativeDraftFile(repoId)) continue;
-        const key = repoId.toLowerCase();
-        if (!candidates.has(key) || !candidates.get(key)?.summary) {
-          candidates.set(key, { repoId, summary: raw });
-        }
-      }
-      await sleep(PAGE_SLEEP_MS);
-    }
-  }
-
-  for (const { task, pages } of TASK_SCANS) {
-    for (let page = 1; page <= pages; page += 1) {
-      const models = await fetchListingPage('', page, PAGE_SIZE, task, reqCount++);
-      if (!models.length) break;
-      for (const raw of models) {
-        const repoId = repoIdOf(raw);
-        if (!repoId || isSpeculativeDraftFile(repoId)) continue;
-        const key = repoId.toLowerCase();
-        if (!candidates.has(key) || !candidates.get(key)?.summary) {
-          candidates.set(key, { repoId, summary: raw });
-        }
-      }
-      console.log(`[backfill] discovered task=${task} page=${page} unique=${candidates.size}`);
-      await sleep(PAGE_SLEEP_MS);
-    }
-  }
-
-  const ordered = [...candidates.values()].slice(0, MAX_MODELS);
-  console.log(`[backfill] hydrating ${ordered.length} candidates (concurrency=${CONCURRENCY}, dryRun=${DRY_RUN})`);
-
-  let cursor = 0;
+  let ready: CatalogModel[] = [];
   let hydratedCount = 0;
   let skippedCount = 0;
-  let pinnedCount = 0;
-  const ready: CatalogModel[] = [];
 
-  const workers = Array.from({ length: Math.min(CONCURRENCY, ordered.length) }, async () => {
-    while (cursor < ordered.length) {
-      const idx = cursor++;
-      const entry = ordered[idx];
-      const model = await hydrateCandidate(entry.repoId, entry.summary, idx);
-      if (model && model.runtime?.revision && SHA40_PATTERN.test(model.runtime.revision)) {
-        ready.push(model);
-        hydratedCount += 1;
-        pinnedCount += 1;
-      } else {
-        skippedCount += 1;
-      }
-      if ((hydratedCount + skippedCount) % 25 === 0) {
-        console.log(
-          `[backfill] progress ${hydratedCount + skippedCount}/${ordered.length} hydrated=${hydratedCount} skipped=${skippedCount}`,
-        );
+  if (FROM_CACHE && CACHE_FILE && existsSync(CACHE_FILE)) {
+    ready = JSON.parse(readFileSync(CACHE_FILE, 'utf8')) as CatalogModel[];
+    hydratedCount = ready.length;
+    console.log(`[backfill] loaded ${ready.length} hydrated models from ${CACHE_FILE}`);
+  } else {
+    const alreadyFresh = readFreshPinnedRepoIds();
+    console.log(`[backfill] skipping ${alreadyFresh.size} repos already freshly pinned in D1`);
+
+    const candidates = new Map<string, { repoId: string; summary?: ModelScopeModel }>();
+    for (const seed of CURATED_FLAGSHIP_SEEDS) {
+      candidates.set(seed.toLowerCase(), { repoId: seed });
+    }
+
+    let reqCount = 0;
+    for (const query of FAMILY_QUERIES) {
+      for (const task of ['unfiltered', 'all'] as const) {
+        const models = await fetchListingPage(query, 1, 25, task, reqCount++);
+        for (const raw of models) {
+          const repoId = repoIdOf(raw);
+          if (!repoId || isSpeculativeDraftFile(repoId)) continue;
+          const key = repoId.toLowerCase();
+          if (!candidates.has(key) || !candidates.get(key)?.summary) {
+            candidates.set(key, { repoId, summary: raw });
+          }
+        }
+        await sleep(PAGE_SLEEP_MS);
       }
     }
-  });
-  await Promise.all(workers);
+
+    for (const { task, pages } of TASK_SCANS) {
+      for (let page = 1; page <= pages; page += 1) {
+        const models = await fetchListingPage('', page, PAGE_SIZE, task, reqCount++);
+        if (!models.length) break;
+        for (const raw of models) {
+          const repoId = repoIdOf(raw);
+          if (!repoId || isSpeculativeDraftFile(repoId)) continue;
+          const key = repoId.toLowerCase();
+          if (!candidates.has(key) || !candidates.get(key)?.summary) {
+            candidates.set(key, { repoId, summary: raw });
+          }
+        }
+        console.log(`[backfill] discovered task=${task} page=${page} unique=${candidates.size}`);
+        await sleep(PAGE_SLEEP_MS);
+      }
+    }
+
+    const ordered = [...candidates.values()]
+      .filter((entry) => !alreadyFresh.has(entry.repoId.toLowerCase()))
+      .slice(0, MAX_MODELS);
+    console.log(
+      `[backfill] hydrating ${ordered.length} candidates (concurrency=${CONCURRENCY}, dryRun=${DRY_RUN})`,
+    );
+
+    let cursor = 0;
+    const workers = Array.from({ length: Math.min(CONCURRENCY, ordered.length) }, async () => {
+      while (cursor < ordered.length) {
+        const idx = cursor++;
+        const entry = ordered[idx];
+        const model = await hydrateCandidate(entry.repoId, entry.summary, idx);
+        if (model && model.runtime?.revision && SHA40_PATTERN.test(model.runtime.revision)) {
+          ready.push(model);
+          hydratedCount += 1;
+        } else {
+          skippedCount += 1;
+        }
+        if ((hydratedCount + skippedCount) % 25 === 0) {
+          console.log(
+            `[backfill] progress ${hydratedCount + skippedCount}/${ordered.length} hydrated=${hydratedCount} skipped=${skippedCount}`,
+          );
+        }
+      }
+    });
+    await Promise.all(workers);
+    if (CACHE_FILE) {
+      writeFileSync(CACHE_FILE, JSON.stringify(ready), 'utf8');
+      console.log(`[backfill] cached ${ready.length} hydrated models to ${CACHE_FILE}`);
+    }
+  }
 
   console.log(`[backfill] writing ${ready.length} pinned verified models to D1 in batches of ${BATCH_SIZE}`);
+  let written = 0;
   for (let offset = 0; offset < ready.length; offset += BATCH_SIZE) {
     const chunk = ready.slice(offset, offset + BATCH_SIZE);
-    executeD1SqlFile(buildUpsertBatchSql(chunk), `batch-${offset}`);
-    console.log(`[backfill] wrote ${Math.min(offset + chunk.length, ready.length)}/${ready.length}`);
+    try {
+      executeD1SqlFile(buildUpsertBatchSql(chunk), `batch-${offset}`);
+      written += chunk.length;
+    } catch {
+      console.warn(`[backfill] batch-${offset} failed; retrying one-by-one`);
+      for (const single of chunk) {
+        try {
+          executeD1SqlFile(buildUpsertBatchSql([single]), `single-${written}`);
+          written += 1;
+        } catch (singleErr) {
+          console.warn(
+            `[backfill] skipped D1 write for ${single.repoId}: ${singleErr instanceof Error ? singleErr.message.slice(0, 160) : String(singleErr)}`,
+          );
+        }
+      }
+    }
+    console.log(`[backfill] wrote ${written}/${ready.length}`);
   }
 
   // Purge cached search pages so live /v1/catalog/search immediately reflects fresh rows.
   executeD1SqlFile('DELETE FROM catalog_pages;', 'clear-cache');
   console.log(
-    `[backfill] complete: hydrated=${hydratedCount}, pinned40=${pinnedCount}, skipped=${skippedCount}`,
+    `[backfill] complete: hydrated=${hydratedCount}, written=${written}, skipped=${skippedCount}`,
   );
 }
 
