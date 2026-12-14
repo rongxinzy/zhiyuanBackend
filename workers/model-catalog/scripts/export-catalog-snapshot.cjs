@@ -8,13 +8,15 @@ const config = path.resolve(__dirname, '../wrangler.jsonc');
 const query = `
   SELECT model_json, parameter_count, published_at, featured, featured_rank
   FROM models
-  WHERE source = 'modelscope-gguf' AND metadata_status = 'verified'
+  WHERE source = 'modelscope-gguf'
+    AND metadata_status = 'verified'
+    AND length(COALESCE(json_extract(model_json, '$.runtime.revision'), '')) = 40
   ORDER BY parameter_count_known DESC, parameter_count ASC, published_at DESC, repo_id ASC
 `;
 const [result] = JSON.parse(execFileSync('wrangler', [
   'd1', 'execute', 'zhiyuan-model-catalog', '--remote', '--config', config,
   '--command', query, '--json',
-], { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024, timeout: 120_000 }));
+], { encoding: 'utf8', maxBuffer: 128 * 1024 * 1024, timeout: 120_000 }));
 if (!result.success) throw new Error('Could not export the verified D1 catalog');
 
 const repoPattern = /^[a-z0-9_-][a-z0-9_.-]*\/[a-z0-9_-][a-z0-9_.-]*$/i;
