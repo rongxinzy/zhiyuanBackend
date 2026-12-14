@@ -4,7 +4,9 @@ import {
   buildRepoFilesUrl,
   buildSearchUrl,
   extractLegacyMultiGpuEvidence,
+  extractQuantization,
   getModelScopeDetail,
+  isSpeculativeDraftFile,
   isVerifiedGgufModel,
   ModelScopeHttpError,
   normalizeModel,
@@ -68,8 +70,11 @@ describe('ModelScope GGUF adapter', () => {
   });
 
   it('builds the official filtered search and recursive file-list URLs', () => {
-    expect(buildSearchUrl('Qwen3', 2, 12)).toContain('filter.library=gguf');
+    expect(buildSearchUrl('Qwen3', 2, 12)).toContain('filter.library=GGUF');
     expect(buildSearchUrl('Qwen3', 2, 12)).toContain('filter.task=text-generation');
+    expect(buildSearchUrl('', 1, 20, 'vision')).toContain('filter.task=image-text-to-text');
+    expect(buildSearchUrl('', 1, 20, 'any-to-any')).toContain('filter.task=any-to-any');
+    expect(buildSearchUrl('', 1, 20, 'unfiltered')).not.toContain('filter.task=');
     expect(buildRepoFilesUrl('Qwen', 'Qwen3-8B-GGUF')).toContain(
       '/api/v1/models/Qwen/Qwen3-8B-GGUF/repo/files',
     );
@@ -159,7 +164,7 @@ describe('ModelScope GGUF adapter', () => {
       });
     });
 
-    const result = await searchModelScope('pool-token', 'Qwen3', 1, 20, fetcher);
+    const result = await searchModelScope('pool-token', 'Qwen3', 1, 20, 'all', fetcher);
 
     expect(result.total).toBe(593);
     expect(result.models).toHaveLength(1);
@@ -178,7 +183,7 @@ describe('ModelScope GGUF adapter', () => {
     });
     expect(fetcher).toHaveBeenCalledTimes(3);
     expect(result.models[0].runtime?.status).toBe('documented');
-    expect(result.models[0].capability).toContain('code');
+    expect(result.models[0].capability).toContain('chat');
     expect(result.models[0].capability).not.toContain('vision');
   });
 
@@ -250,7 +255,7 @@ describe('ModelScope GGUF adapter', () => {
       });
     });
 
-    await expect(searchModelScope(undefined, '', 1, 20, fetcher)).resolves.toMatchObject({
+    await expect(searchModelScope(undefined, '', 1, 20, 'all', fetcher)).resolves.toMatchObject({
       models: [],
       total: 1,
     });
@@ -261,7 +266,7 @@ describe('ModelScope GGUF adapter', () => {
       jsonResponse({}, { status: 429, headers: { 'retry-after': '37' } }),
     );
 
-    await expect(searchModelScope('pool-token', '', 1, 20, fetcher)).rejects.toMatchObject({
+    await expect(searchModelScope('pool-token', '', 1, 20, 'all', fetcher)).rejects.toMatchObject({
       name: ModelScopeHttpError.name,
       status: 429,
       retryAfterSeconds: 37,
@@ -333,5 +338,56 @@ describe('split-GGUF recommendation', () => {
     ];
     files[0] = { ...files[0], kind: 'mmproj' };
     expect(recommendedFile(files)?.path).toBe('Model-Q4_K_M.gguf');
+  });
+
+  it('filters speculative draft repos and strips draft files while keeping mmproj and shards', () => {
+    expect(isSpeculativeDraftFile('OpenBMB/MiniCPM5-15B-A2.5B-DSpark-GGUF')).toBe(true);
+    expect(isSpeculativeDraftFile('unsloth/Qwen3.6-27B-MTP-GGUF')).toBe(true);
+    expect(isSpeculativeDraftFile('owner/Model-Eagle3-GGUF')).toBe(true);
+    expect(isSpeculativeDraftFile('MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf')).toBe(true);
+
+    expect(
+      normalizeModel({
+        id: 'OpenBMB/MiniCPM5-15B-A2.5B-DSpark-GGUF',
+        tags: ['library:gguf'],
+        files: [{ Path: 'dspark-Q4_K_M.gguf', Size: 400_000_000, Sha256: SHA, Revision: 'b'.repeat(40) }],
+      }),
+    ).toBeNull();
+
+    const normalized = normalizeModel({
+      id: 'unsloth/Qwen4-35B-A3B-GGUF',
+      display_name: 'Qwen4-35B-A3B-GGUF',
+      tasks: ['image-text-to-text'],
+      tags: ['library:gguf', 'task:image-text-to-text'],
+      files: [
+        { Path: 'MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf', Size: 240_000_000, Sha256: SHA, Revision: 'b'.repeat(40) },
+        { Path: 'MTP/mtp-Qwen4-35B-A3B-Q8_0.gguf', Size: 2_000_000_000, Sha256: SHA, Revision: 'b'.repeat(40) },
+        { Path: 'Qwen4-35B-A3B-UD-Q4_K_XL.gguf', Size: 21_000_000_000, Sha256: SHA, Revision: 'b'.repeat(40) },
+        { Path: 'BF16/Qwen4-35B-A3B-BF16-00001-of-00003.gguf', Size: 36_000_000_000, Sha256: SHA, Revision: 'b'.repeat(40) },
+        { Path: 'BF16/Qwen4-35B-A3B-BF16-00002-of-00003.gguf', Size: 35_000_000_000, Sha256: SHA, Revision: 'b'.repeat(40) },
+        { Path: 'mmproj-F32.gguf', Size: 1_780_000_000, Sha256: SHA, Revision: 'b'.repeat(40) },
+        { Path: 'mmproj-BF16.gguf', Size: 902_000_000, Sha256: SHA, Revision: 'b'.repeat(40) },
+      ],
+    });
+
+    expect(normalized).not.toBeNull();
+    expect(normalized?.files?.some((f) => /dflash|mtp/i.test(f.path))).toBe(false);
+    expect(normalized?.filePath).toBe('Qwen4-35B-A3B-UD-Q4_K_XL.gguf');
+    expect(normalized?.recommendedTag).toBe('UD-Q4_K_XL');
+    expect(normalized?.mmprojFilePath).toBe('mmproj-BF16.gguf');
+    expect(normalized?.files?.some((f) => f.path.includes('-00001-of-00003.gguf'))).toBe(true);
+    expect(normalized?.capability).toContain('vision');
+  });
+
+  it('extracts modern quantization tags including UD, MXFP4, BF16, FP16, TQ, and IQ1', () => {
+    expect(extractQuantization('Qwen4-35B-A3B-UD-Q4_K_XL.gguf')).toBe('UD-Q4_K_XL');
+    expect(extractQuantization('Qwen4-35B-A3B-UD_Q5_K_XL.gguf')).toBe('UD-Q5_K_XL');
+    expect(extractQuantization('Qwen3.5-35B-A3B-MXFP4_MOE.gguf')).toBe('MXFP4_MOE');
+    expect(extractQuantization('gpt-oss-20b-MXFP4.gguf')).toBe('MXFP4');
+    expect(extractQuantization('BF16/Model-BF16-00001-of-00003.gguf')).toBe('BF16');
+    expect(extractQuantization('Model-FP16.gguf')).toBe('FP16');
+    expect(extractQuantization('Model-UD-TQ1_0.gguf')).toBe('UD-TQ1_0');
+    expect(extractQuantization('Model-TQ2_0.gguf')).toBe('TQ2_0');
+    expect(extractQuantization('Model-IQ1_M.gguf')).toBe('IQ1_M');
   });
 });

@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 
 import type { CatalogEnv } from '../src/env';
-import { withModelScope } from '../src/tokenPool';
+import { tokenBundle, withModelScope } from '../src/tokenPool';
 
 type Lease = { leaseId: string; leasedUntil: string };
 
@@ -112,5 +112,44 @@ describe('ModelScope Worker token pool', () => {
     await expect(Promise.all(requests)).resolves.toHaveLength(3);
     expect(maxActive).toBe(2);
     expect(database.leases.size).toBe(0);
+  });
+
+  it('reads MODEL_SCOPE_TOKEN_BUNDLE when configured as plain secret_text string', async () => {
+    const database = new FakeD1();
+    const env = {
+      DB: database,
+      MODEL_SCOPE_TOKEN_BUNDLE: JSON.stringify([{ id: 'primary', token: 'plain-secret' }]),
+      MODELSCOPE_TOKEN_BUNDLE: JSON.stringify([{ id: 'fallback', token: 'fallback-secret' }]),
+    } as unknown as CatalogEnv;
+
+    await expect(tokenBundle(env)).resolves.toEqual([{ id: 'primary', token: 'plain-secret' }]);
+    await expect(withModelScope(env, async (token) => token)).resolves.toBe('plain-secret');
+  });
+
+  it('reads MODEL_SCOPE_TOKEN_BUNDLE when configured as a Secrets Store binding', async () => {
+    const database = new FakeD1();
+    const env = {
+      DB: database,
+      MODEL_SCOPE_TOKEN_BUNDLE: {
+        async get() {
+          return JSON.stringify([{ id: 'primary', token: 'store-secret' }]);
+        },
+      },
+      MODELSCOPE_TOKEN_BUNDLE: '',
+    } as unknown as CatalogEnv;
+
+    await expect(tokenBundle(env)).resolves.toEqual([{ id: 'primary', token: 'store-secret' }]);
+    await expect(withModelScope(env, async (token) => token)).resolves.toBe('store-secret');
+  });
+
+  it('falls back to MODELSCOPE_TOKEN_BUNDLE when MODEL_SCOPE_TOKEN_BUNDLE is empty', async () => {
+    const database = new FakeD1();
+    const env = {
+      DB: database,
+      MODEL_SCOPE_TOKEN_BUNDLE: '',
+      MODELSCOPE_TOKEN_BUNDLE: JSON.stringify([{ id: 'primary', token: 'fallback-secret' }]),
+    } as unknown as CatalogEnv;
+
+    await expect(tokenBundle(env)).resolves.toEqual([{ id: 'primary', token: 'fallback-secret' }]);
   });
 });
