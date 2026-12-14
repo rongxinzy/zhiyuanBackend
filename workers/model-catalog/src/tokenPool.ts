@@ -50,11 +50,21 @@ export function parseTokens(raw: string | null | undefined): TokenEntry[] {
   }
 }
 
-async function tokenBundle(env: CatalogEnv): Promise<TokenEntry[]> {
-  const secretStoreValue = env.MODEL_SCOPE_TOKEN_BUNDLE
-    ? await env.MODEL_SCOPE_TOKEN_BUNDLE.get()
-    : null;
-  return parseTokens(secretStoreValue ?? env.MODELSCOPE_TOKEN_BUNDLE);
+async function readSecretValue(value: unknown): Promise<string | null> {
+  if (typeof value === 'string') return value;
+  if (value && typeof value === 'object' && typeof (value as { get?: unknown }).get === 'function') {
+    return await (value as { get(): Promise<string | null> }).get();
+  }
+  return null;
+}
+
+export async function tokenBundle(env: CatalogEnv): Promise<TokenEntry[]> {
+  const secretStoreValue = await readSecretValue(env.MODEL_SCOPE_TOKEN_BUNDLE);
+  if (secretStoreValue) {
+    const tokens = parseTokens(secretStoreValue);
+    if (tokens.length) return tokens;
+  }
+  return parseTokens(await readSecretValue(env.MODELSCOPE_TOKEN_BUNDLE));
 }
 
 async function syncTokenRows(env: CatalogEnv, tokens: TokenEntry[]): Promise<void> {

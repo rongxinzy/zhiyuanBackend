@@ -16,11 +16,57 @@ const MODEL_SCOPE_FILES_ENDPOINT = 'https://www.modelscope.cn';
 const GGUF_PATTERN = /\.gguf$/i;
 const GGUF_SHARD_PATTERN = /-\d{5}-of-\d{5}\.gguf$/i;
 const SHA256_PATTERN = /^[a-f0-9]{64}$/i;
+const DRAFT_HEAD_PATTERN = /(?:^|[-_./])(eagle3?|dspark|mtp|dflash\d*)(?:[-_./]|$)/i;
 const QUANT_PATTERN =
-  /(?:^|[-_.])(q[234568](?:_[0-9]+)?(?:_[kmst](?:_?[sml])?)?|iq[1-4]_[a-z0-9]+|f16|f32)(?:[-_.]|$)/i;
+  /(?:^|[-_./])((?:ud[-_])?(?:q[234568](?:_[0-9]+)?(?:_[kmst](?:_?(?:xl|[sml]))?)?|iq[1-4]_[a-z0-9]+|tq[12]_0)|mxfp4(?:_moe)?|bf16|fp16|f16|f32)(?:[-_.]|$)/i;
 const NON_GENERATIVE_GGUF_PATTERN =
   /(?:^|[/\s._-])(?:embedding|embed|bge|e5|gte|rerank(?:er)?|sentence[-_ ]transformers?|clip|siglip|colbert|vector(?:izer)?|text[-_ ]embedding|flux|comfyui|stable[-_ ]diffusion|sdxl|controlnet|diffusion|vae|image[-_ ]generation|image[-_ ]to[-_ ]image|lora|adapter)(?=$|[/\s._-])/i;
 const MODEL_SCOPE_FETCH_CONCURRENCY = 4;
+
+export type ModelScopeSearchTask = CatalogTask | 'any-to-any' | 'unfiltered';
+
+export const CURATED_FLAGSHIP_SEEDS: readonly string[] = [
+  'unsloth/Qwen4-35B-A3B-GGUF',
+  'ggml-org/Qwen4-35B-A3B-GGUF',
+  'lmstudio-community/Qwen4-35B-A3B-GGUF',
+  'bartowski/Qwen4-35B-A3B-GGUF',
+  'OpenBMB/MiniCPM5-15B-A2.5B-GGUF',
+  'bartowski/MiniCPM5-15B-A2.5B-GGUF',
+  'OpenBMB/MiniCPM5-2B-gguf',
+  'OpenBMB/MiniCPM5-1B-GGUF',
+  'unsloth/gemma-4-26B-A4B-it-GGUF',
+  'unsloth/gemma-4-31B-it-GGUF',
+  'unsloth/gemma-4-12b-it-GGUF',
+  'unsloth/gemma-4-E4B-it-GGUF',
+  'unsloth/gemma-4-E2B-it-GGUF',
+  'unsloth/GLM-4.7-Flash-GGUF',
+  'unsloth/gpt-oss-20b-GGUF',
+  'ggml-org/gpt-oss-20b-GGUF',
+  'unsloth/Qwen3-Coder-30B-A3B-Instruct-GGUF',
+  'lmstudio-community/Qwen3.6-35B-A3B-GGUF',
+  'unsloth/Qwen3.6-35B-A3B-GGUF',
+  'unsloth/Qwen3.5-35B-A3B-GGUF',
+  'unsloth/Qwen3.5-27B-GGUF',
+  'unsloth/Qwen3.5-9B-GGUF',
+  'OpenBMB/MiniCPM-V-4_5-gguf',
+  'OpenBMB/MiniCPM-V-4-gguf',
+  'OpenBMB/MiniCPM-V-2_6-gguf',
+  'OpenBMB/MiniCPM-o-2_6-gguf',
+  'bartowski/MiniCPM-o-2_6-GGUF',
+  'Qwen/Qwen3-8B-GGUF',
+  'Qwen/Qwen3-4B-GGUF',
+  'Qwen/Qwen2.5-Coder-7B-Instruct-GGUF',
+];
+
+export function isSpeculativeDraftFile(value: string): boolean {
+  return DRAFT_HEAD_PATTERN.test(value);
+}
+
+export function extractQuantization(filePath: string): string | undefined {
+  const base = filePath.split('/').at(-1) ?? filePath;
+  const match = base.match(QUANT_PATTERN)?.[1];
+  return match ? match.toUpperCase().replace(/^UD_/, 'UD-') : undefined;
+}
 
 function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
@@ -158,7 +204,8 @@ function fileRecord(file: ModelScopeFile, repoId: string, fallbackRevision = 'ma
       file.Rfilename,
   );
   if (!filePath || !GGUF_PATTERN.test(filePath)) return null;
-  const quantization = filePath.match(QUANT_PATTERN)?.[1]?.toUpperCase();
+  if (/imatrix/i.test(filePath) || isSpeculativeDraftFile(filePath)) return null;
+  const quantization = extractQuantization(filePath);
   const sizeBytes = asNumber(file.size ?? file.Size);
   const sha256 = asString(file.sha256 ?? file.Sha256);
   const revision = asString(file.revision ?? file.Revision) ?? fallbackRevision;
@@ -194,7 +241,18 @@ export function shardGroups(files: CatalogFile[]): Map<string, CatalogFile[]> {
   return groups;
 }
 
-const QUANT_PREFERENCES = ['Q4_K_M', 'Q5_K_M', 'Q5_0', 'Q4_0', 'Q6_K', 'Q8_0'];
+const QUANT_PREFERENCES = [
+  'Q4_K_M',
+  'MXFP4',
+  'MXFP4_MOE',
+  'UD-Q4_K_XL',
+  'Q5_K_M',
+  'UD-Q5_K_XL',
+  'Q6_K',
+  'Q8_0',
+  'Q4_0',
+  'Q5_0',
+];
 
 export function recommendedFile(files: CatalogFile[]): CatalogFile | undefined {
   const installable = files.filter(
@@ -225,12 +283,7 @@ export function recommendedFile(files: CatalogFile[]): CatalogFile | undefined {
   // for directory-layout shards, the bare base for root-level ones). Reading
   // the raw file path is unreliable: "Q4_K_M/Model-Q4_K_M-00001-of-00004.gguf"
   // would extract "Q4_K" from the directory separator.
-  const groupQuantization = (key: string): string | undefined => {
-    const base = key.split('/').at(-1) ?? key;
-    return base.match(
-      /(?:^|[-_.])(q[234568](?:_[0-9]+)?(?:_[kmst](?:_?[sml])?)?|iq[1-4]_[a-z0-9]+|f16|f32)(?:[-_.]|$)/i,
-    )?.[1]?.toUpperCase();
-  };
+  const groupQuantization = (key: string): string | undefined => extractQuantization(key);
   const quantizationRank = (quantization?: string): number => {
     const index = QUANT_PREFERENCES.indexOf((quantization ?? '').toUpperCase());
     return index === -1 ? QUANT_PREFERENCES.length : index;
@@ -307,13 +360,16 @@ export function normalizeModel(
   requireVerifiedFiles = true,
 ): CatalogModel | null {
   const repoId = normalizedRepoId(model);
-  if (repoId === 'unknown/unknown') return null;
+  if (repoId === 'unknown/unknown' || isSpeculativeDraftFile(repoId)) return null;
   const name = asString(model.display_name ?? model.name) ?? repoId.split('/').at(-1) ?? repoId;
   const files = normalizeFiles(model.siblings ?? model.files, repoId);
   const selectedFile = files.find((file) => file.isRecommended);
-  const mmprojFile = files.find(
+  const verifiedMmprojFiles = files.filter(
     (file) => file.kind === 'mmproj' && Boolean(file.sizeBytes && file.sha256),
   );
+  const mmprojFile =
+    verifiedMmprojFiles.find((file) => /(?:bf16|f16|fp16)/i.test(file.path)) ??
+    verifiedMmprojFiles[0];
   const searchable = `${repoId} ${name} ${asString(model.description) ?? ''} ${normalizeTags(model.tags).join(' ')}`;
   if (NON_GENERATIVE_GGUF_PATTERN.test(searchable)) return null;
   if (requireVerifiedFiles && !selectedFile) return null;
@@ -570,7 +626,7 @@ export function buildSearchUrl(
   query: string,
   pageNumber: number,
   pageSize: number,
-  task: CatalogTask = 'all',
+  task: ModelScopeSearchTask = 'all',
 ): string {
   const url = new URL(`${MODEL_SCOPE_ENDPOINT}/openapi/v1/models`);
   // snake_case paging params page correctly; camelCase PageNumber is silently
@@ -580,13 +636,15 @@ export function buildSearchUrl(
   if (query.trim()) url.searchParams.set('search', query.trim());
   url.searchParams.set('sort', 'downloads');
   url.searchParams.set('filter.library', 'GGUF');
-  // Vision-language models use the image-text-to-text pipeline. A hard-coded
-  // text-generation filter silently excludes them from upstream results, so
-  // the pipeline filter follows the requested task.
-  url.searchParams.set(
-    'filter.task',
-    task === 'vision' ? 'image-text-to-text' : 'text-generation',
-  );
+  // Vision-language and omni models use image-text-to-text / any-to-any, and
+  // some popular GGUF repos carry no task tag at all ('unfiltered').
+  if (task === 'vision') {
+    url.searchParams.set('filter.task', 'image-text-to-text');
+  } else if (task === 'any-to-any') {
+    url.searchParams.set('filter.task', 'any-to-any');
+  } else if (task !== 'unfiltered') {
+    url.searchParams.set('filter.task', 'text-generation');
+  }
   url.searchParams.set('page_number', String(pageNumber));
   url.searchParams.set('page_size', String(pageSize));
   return url.toString();
@@ -636,7 +694,7 @@ export async function searchModelScope(
   query: string,
   pageNumber = 1,
   pageSize = 20,
-  task: CatalogTask = 'all',
+  task: ModelScopeSearchTask = 'all',
   fetcher: typeof fetch = fetch,
   hydrateDetails = true,
 ): Promise<{ models: CatalogModel[]; total?: number }> {

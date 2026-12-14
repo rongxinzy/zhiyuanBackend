@@ -1,7 +1,9 @@
-import type { CatalogEnv, CatalogSyncMessage } from './env';
+import type { CatalogEnv, CatalogSyncMessage, CatalogSyncTask } from './env';
 import {
   createCatalogResponse,
+  CURATED_FLAGSHIP_SEEDS,
   getModelScopeDetail,
+  isSpeculativeDraftFile,
   isVerifiedGgufModel,
   ModelScopeHttpError,
   SCORE_VERSION,
@@ -225,6 +227,7 @@ function matchesFilters(
   // must still surface with a verify-and-install affordance. Upstream search
   // results are already verified by searchModelScope before this filter runs.
   if (
+    isSpeculativeDraftFile(model.repoId) ||
     NON_GENERATIVE_GGUF_PATTERN.test(
       `${model.repoId} ${model.name} ${model.description} ${model.tags.join(' ')}`,
     )
@@ -994,7 +997,10 @@ async function refreshFeatured(env: CatalogEnv): Promise<void> {
 
 async function hydrateModel(env: CatalogEnv, repoId: string): Promise<void> {
   const stored = await readStoredModel(env, repoId);
-  if (stored?.fresh) return;
+  const hasPinnedRevision = Boolean(
+    stored?.model.runtime?.revision && /^[a-f0-9]{40}$/i.test(stored.model.runtime.revision),
+  );
+  if (stored?.fresh && hasPinnedRevision) return;
   const [owner, repo] = repoId.split('/');
   if (!owner || !repo) return;
   let model: CatalogModel | null;
@@ -1013,8 +1019,14 @@ async function hydrateModel(env: CatalogEnv, repoId: string): Promise<void> {
   if (model) await upsertModels(env, [model]);
 }
 
-const TOP_MODEL_SCAN_PAGES = 5;
+const TOP_MODEL_SCAN_PAGES: ReadonlyArray<{ task: CatalogSyncTask; pages: number }> = [
+  { task: 'all', pages: 5 },
+  { task: 'vision', pages: 5 },
+  { task: 'any-to-any', pages: 2 },
+  { task: 'unfiltered', pages: 3 },
+];
 const TOP_MODEL_SCAN_PAGE_SIZE = 50;
+const STALE_HYDRATE_BATCH_LIMIT = 30;
 const QUEUE_SEND_BATCH_LIMIT = 100;
 const CATALOGUE_SYNC_PAGE_SIZE = 50;
 // ModelScope caps search paging at ~60-70 pages (observed HTTP 403 beyond),
@@ -1022,6 +1034,7 @@ const CATALOGUE_SYNC_PAGE_SIZE = 50;
 // serve; deeper pages would retry into 403 loops forever.
 const CATALOGUE_SYNC_MAX_PAGES = 60;
 const CATALOGUE_COVERAGE_THRESHOLD = 0.9;
+const CATALOGUE_RESWEEP_INTERVAL_MS = 7 * 24 * 60 * 60 * 1000;
 const QUEUE_UPSTREAM_PACE_MS = 1_000;
 
 function wait(ms: number): Promise<void> {
@@ -1030,11 +1043,7 @@ function wait(ms: number): Promise<void> {
 
 /**
  * Backfill the verified D1 library page by page until it covers the upstream
- * catalogue. Passive hydration only adds pages users actually visited, which
- * leaves category pages (code/vision/…) far too thin. The full sweep is
- * expensive (every search hit is hydrated with file metadata), so it runs only
- * while library coverage stays below the threshold; once covered, the top-model
- * scan in enqueueTopModels keeps the library fresh incrementally.
+ * catalogue, and re-sweep whenever the freshest verified record goes stale.
  */
 async function enqueueCatalogueSync(env: CatalogEnv): Promise<void> {
   const first = await withModelScope(env, (token) =>
@@ -1042,15 +1051,19 @@ async function enqueueCatalogueSync(env: CatalogEnv): Promise<void> {
   );
   const upstreamTotal = first.total ?? first.models.length;
   if (upstreamTotal <= 0) return;
-  const stored = await env.DB.prepare('SELECT COUNT(*) AS n FROM models').first<{ n: number }>();
-  // Coverage is measured against the reachable catalogue (page-depth cap),
-  // not the upstream total — otherwise the sweep would re-fire forever.
+  const stats = await env.DB.prepare(
+    `SELECT COUNT(*) AS n, MAX(updated_at) AS newest_updated_at
+     FROM models WHERE metadata_status = 'verified'`,
+  ).first<{ n: number; newest_updated_at: string | null }>();
   const reachableTotal = Math.min(
     upstreamTotal,
     CATALOGUE_SYNC_MAX_PAGES * CATALOGUE_SYNC_PAGE_SIZE,
   );
-  const coverage = stored?.n ? stored.n / reachableTotal : 0;
-  if (coverage >= CATALOGUE_COVERAGE_THRESHOLD) return;
+  const coverage = stats?.n ? stats.n / reachableTotal : 0;
+  const newestTs = stats?.newest_updated_at ? Date.parse(stats.newest_updated_at) : NaN;
+  const libraryFresh =
+    Number.isFinite(newestTs) && Date.now() - newestTs < CATALOGUE_RESWEEP_INTERVAL_MS;
+  if (coverage >= CATALOGUE_COVERAGE_THRESHOLD && libraryFresh) return;
   await upsertModels(env, first.models, false);
   const totalPages = Math.min(
     CATALOGUE_SYNC_MAX_PAGES,
@@ -1058,7 +1071,15 @@ async function enqueueCatalogueSync(env: CatalogEnv): Promise<void> {
   );
   const messages: CatalogSyncMessage[] = [];
   for (let page = 2; page <= totalPages; page += 1) {
-    messages.push({ kind: 'sync-page', page });
+    messages.push({ kind: 'sync-page', page, task: 'all' });
+  }
+  for (const extra of [
+    { task: 'vision' as const, pages: 10 },
+    { task: 'any-to-any' as const, pages: 4 },
+  ]) {
+    for (let page = 1; page <= extra.pages; page += 1) {
+      messages.push({ kind: 'sync-page', page, task: extra.task });
+    }
   }
   for (let offset = 0; offset < messages.length; offset += QUEUE_SEND_BATCH_LIMIT) {
     await env.MODEL_SYNC_QUEUE.sendBatch(
@@ -1067,44 +1088,70 @@ async function enqueueCatalogueSync(env: CatalogEnv): Promise<void> {
   }
 }
 
-async function syncCataloguePage(env: CatalogEnv, page: number): Promise<void> {
+async function syncCataloguePage(
+  env: CatalogEnv,
+  page: number,
+  task: CatalogSyncTask = 'all',
+): Promise<void> {
   // Gentle soft rate-limit: queue consumers run several batches in parallel
   // and ModelScope throttles aggressive bursts, so pace each page request.
   await wait(QUEUE_UPSTREAM_PACE_MS);
   const result = await withModelScope(env, (token) =>
-    searchModelScope(token, '', page, CATALOGUE_SYNC_PAGE_SIZE, 'all', fetch, false),
+    searchModelScope(token, '', page, CATALOGUE_SYNC_PAGE_SIZE, task, fetch, false),
   );
   await upsertModels(env, result.models, false);
 }
 
 /**
- * Discover new models by scanning the top-downloaded GGUF list on ModelScope
- * for both the text-generation and image-text-to-text pipelines, then queue
- * hydration for every repo id. Hydration skips models already stored fresh,
- * so repeated runs only add genuinely new entries.
+ * Discover new models by scanning the top-downloaded GGUF lists across
+ * text-generation, image-text-to-text, any-to-any, and untagged repos, plus
+ * curated flagship seeds and a bounded stale-refresh slice.
  */
 async function enqueueTopModels(env: CatalogEnv): Promise<void> {
   const messages: CatalogSyncMessage[] = [];
   const seen = new Set<string>();
-  // Only queue hydration for repos the library has not seen yet; blindly
-  // re-enqueueing every scanned repo each cron run burned through the Queues
-  // free-tier daily write quota (hydrateModel skips fresh rows anyway).
-  const rows = await env.DB.prepare('SELECT repo_id FROM models').all<{ repo_id: string }>();
-  const known = new Set((rows.results ?? []).map((row) => row.repo_id));
-  for (const task of ['all', 'vision'] as const) {
-    for (let page = 1; page <= TOP_MODEL_SCAN_PAGES; page += 1) {
-      // Listing-only scan: hydrateDetails=false keeps the cron run well under
-      // the worker time budget — per-repo detail work happens later inside the
-      // hydrate-model queue consumer.
+  const freshCutoff = new Date(Date.now() - DETAIL_CACHE_TTL_SECONDS * 1000).toISOString();
+  const rows = await env.DB.prepare(
+    `SELECT repo_id, updated_at, json_extract(model_json, '$.runtime.revision') AS revision
+     FROM models`,
+  ).all<{ repo_id: string; updated_at: string | null; revision: string | null }>();
+  const known = new Map<string, { fresh: boolean; pinned: boolean }>();
+  for (const row of rows.results ?? []) {
+    known.set(row.repo_id.toLowerCase(), {
+      fresh: Boolean(row.updated_at && row.updated_at >= freshCutoff),
+      pinned: Boolean(row.revision && /^[a-f0-9]{40}$/i.test(row.revision)),
+    });
+  }
+  const enqueueIfNeeded = (repoId: string, refreshIfStale: boolean): void => {
+    const key = repoId.toLowerCase();
+    if (seen.has(key) || isSpeculativeDraftFile(repoId)) return;
+    const state = known.get(key);
+    if (state && (!refreshIfStale || (state.fresh && state.pinned))) return;
+    seen.add(key);
+    messages.push({ kind: 'hydrate-model', repoId });
+  };
+  for (const seed of CURATED_FLAGSHIP_SEEDS) {
+    enqueueIfNeeded(seed, true);
+  }
+  for (const { task, pages } of TOP_MODEL_SCAN_PAGES) {
+    for (let page = 1; page <= pages; page += 1) {
       const result = await withModelScope(env, (token) =>
         searchModelScope(token, '', page, TOP_MODEL_SCAN_PAGE_SIZE, task, fetch, false),
       );
       for (const model of result.models) {
-        if (seen.has(model.repoId) || known.has(model.repoId)) continue;
-        seen.add(model.repoId);
-        messages.push({ kind: 'hydrate-model', repoId: model.repoId });
+        enqueueIfNeeded(model.repoId, false);
       }
     }
+  }
+  const staleRows = await env.DB.prepare(
+    `SELECT repo_id FROM models
+     WHERE updated_at < ? OR length(COALESCE(json_extract(model_json, '$.runtime.revision'), '')) != 40
+     ORDER BY updated_at ASC LIMIT ?`,
+  )
+    .bind(freshCutoff, STALE_HYDRATE_BATCH_LIMIT)
+    .all<{ repo_id: string }>();
+  for (const row of staleRows.results ?? []) {
+    enqueueIfNeeded(row.repo_id, true);
   }
   for (let offset = 0; offset < messages.length; offset += QUEUE_SEND_BATCH_LIMIT) {
     await env.MODEL_SYNC_QUEUE.sendBatch(
@@ -1252,7 +1299,7 @@ export default {
         const body = message.body as CatalogSyncMessage;
         if (body.kind === 'refresh-featured') await refreshFeatured(env);
         if (body.kind === 'hydrate-model') await hydrateModel(env, body.repoId);
-        if (body.kind === 'sync-page') await syncCataloguePage(env, body.page);
+        if (body.kind === 'sync-page') await syncCataloguePage(env, body.page, body.task ?? 'all');
         message.ack();
       } catch (error) {
         console.error(

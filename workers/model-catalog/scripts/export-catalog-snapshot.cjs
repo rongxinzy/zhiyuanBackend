@@ -18,16 +18,20 @@ const [result] = JSON.parse(execFileSync('wrangler', [
 if (!result.success) throw new Error('Could not export the verified D1 catalog');
 
 const repoPattern = /^[a-z0-9_-][a-z0-9_.-]*\/[a-z0-9_-][a-z0-9_.-]*$/i;
+const draftHeadPattern = /(?:^|[-_./])(eagle3?|dspark|mtp|dflash\d*)(?:[-_./]|$)/i;
 const supportedCapabilities = new Set(['chat', 'reasoning', 'embedding', 'code', 'vision']);
 function exportModel(row) {
   const model = JSON.parse(row.model_json);
-  if (!repoPattern.test(model.repoId) || !model.runtime?.ggufFilesVerified) return null;
+  if (!repoPattern.test(model.repoId) || draftHeadPattern.test(model.repoId) || !model.runtime?.ggufFilesVerified) {
+    return null;
+  }
   const capabilities = (model.capabilities ?? [model.capability].flat())
     .filter(value => supportedCapabilities.has(value));
   const files = (model.files ?? []).filter(file =>
     typeof file.path === 'string' &&
     file.path.toLowerCase().endsWith('.gguf') &&
     !/imatrix/i.test(file.path) &&
+    !draftHeadPattern.test(file.path) &&
     file.path.split('/').every(part => part && part !== '.' && part !== '..' && !/[\\:*?"<>|]/.test(part)) &&
     /^[a-f0-9]{40}$/i.test(file.revision ?? '') &&
     /^[a-f0-9]{64}$/i.test(file.sha256 ?? '') &&
