@@ -17,7 +17,17 @@ class FakeReleases {
   async get(key: string): Promise<R2ObjectBody | null> {
     this.reads.push(key);
     const value = this.objects[key];
-    return value === undefined ? null : ({ text: async () => value } as unknown as R2ObjectBody);
+    return value === undefined ? null : ({
+      body: value,
+      text: async () => value,
+      size: value.length,
+      httpEtag: '"test-etag"',
+      httpMetadata: { contentType: 'application/json', cacheControl: 'no-store' },
+      writeHttpMetadata(headers: Headers) {
+        headers.set('content-type', 'application/json');
+        headers.set('cache-control', 'no-store');
+      },
+    } as unknown as R2ObjectBody);
   }
 }
 
@@ -193,5 +203,55 @@ describe('update Worker dual protocol', () => {
       'https://downloads.rongxzyai.com/releases/2026.10.19-build.1/linux-x64-deb-cuda/zhiyuan.deb',
     );
     assert.equal(unknown.status, 400);
+  });
+
+  it('serves Velopack beta feeds and immutable generation files from their exact R2 keys', async () => {
+    const channel = 'win-x64-lite-beta';
+    const filename = `releases.${channel}.json`;
+    const { env, releases } = environment({
+      [`v2/velopack/${channel}/${filename}`]: '{"Assets":[]}',
+      [`v2/generations/2026.12.15-build.5/${channel}/${filename}`]: '{"Assets":[1]}',
+    });
+
+    const feed = await fetchUpdate(`https://updates.example/v2/velopack/${channel}/${filename}`, env);
+    const generation = await fetchUpdate(
+      `https://updates.example/v2/generations/2026.12.15-build.5/${channel}/${filename}`,
+      env,
+      { method: 'HEAD' },
+    );
+
+    assert.equal(feed.status, 200);
+    assert.equal(await feed.text(), '{"Assets":[]}');
+    assert.equal(feed.headers.get('content-type'), 'application/json');
+    assert.equal(feed.headers.get('cache-control'), 'no-store');
+    assert.equal(generation.status, 200);
+    assert.equal(await generation.text(), '');
+    assert.deepEqual(releases.reads, [
+      `v2/velopack/${channel}/${filename}`,
+      `v2/generations/2026.12.15-build.5/${channel}/${filename}`,
+    ]);
+  });
+
+  it('serves Velopack packages and rejects unknown channels, traversal, and writes', async () => {
+    const channel = 'win-x64-cuda-stable';
+    const filename = 'ZhiYuanAgent-2026.12.15-build.5-full.nupkg';
+    const { env, releases } = environment({
+      [`v2/velopack/${channel}/${filename}`]: 'package-bytes',
+    });
+
+    const packageResponse = await fetchUpdate(`https://updates.example/v2/velopack/${channel}/${filename}`, env);
+    const unknown = await fetchUpdate('https://updates.example/v2/velopack/nightly/latest.json', env);
+    const traversal = await fetchUpdate(
+      'https://updates.example/v2/velopack/win-x64-lite-beta/%2E%2E%2Fsecret.nupkg',
+      env,
+    );
+    const write = await fetchUpdate(`https://updates.example/v2/velopack/${channel}/${filename}`, env, { method: 'POST' });
+
+    assert.equal(packageResponse.status, 200);
+    assert.equal(await packageResponse.text(), 'package-bytes');
+    assert.equal(unknown.status, 400);
+    assert.equal(traversal.status, 400);
+    assert.equal(write.status, 404);
+    assert.deepEqual(releases.reads, [`v2/velopack/${channel}/${filename}`]);
   });
 });

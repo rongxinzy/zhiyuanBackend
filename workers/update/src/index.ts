@@ -8,6 +8,13 @@ const VARIANTS = new Set([
   'cpu', 'cuda', 'deb-cpu', 'deb-cuda', 'appimage-cpu', 'appimage-cuda',
 ]);
 const DOWNLOADS_ORIGIN = 'https://downloads.rongxzyai.com';
+const VELOPACK_CHANNELS = new Set([
+  'win-x64-lite-beta', 'win-x64-lite-stable',
+  'win-x64-cuda-beta', 'win-x64-cuda-stable',
+  'osx-arm64-lite-beta', 'osx-arm64-lite-stable',
+  'osx-x64-lite-beta', 'osx-x64-lite-stable',
+]);
+const VELOPACK_EXTENSIONS = new Set(['json', 'nupkg', 'exe', 'pkg', 'txt']);
 const ARTIFACT_EXTENSIONS = new Set(['appimage', 'blockmap', 'deb', 'dmg', 'exe', 'zip']);
 const ELECTRON_TARGETS = new Map<string, ReadonlySet<string>>([
   ['win32:x64:lite', new Set(['latest.yml'])],
@@ -319,9 +326,54 @@ function handleElectronArtifact(url: URL): Response {
   });
 }
 
+function isSafeVelopackFilename(value: string): boolean {
+  if (!value || value.length > 240 || value === '.' || value === '..') return false;
+  if (/[\\/\u0000-\u001f\u007f]/.test(value)) return false;
+  const extension = value.split('.').at(-1)?.toLowerCase();
+  return extension !== undefined && VELOPACK_EXTENSIONS.has(extension);
+}
+
+async function handleVelopackStatic(request: Request, env: Env, url: URL): Promise<Response> {
+  const segments = url.pathname.split('/').filter(Boolean);
+  const isFeed = segments.length === 4 && segments[0] === 'v2' && segments[1] === 'velopack';
+  const isGeneration = segments.length === 5 && segments[0] === 'v2' && segments[1] === 'generations';
+  if (!isFeed && !isGeneration) return json({ error: 'not_found' }, 404);
+
+  const channel = parsePathSegment(isFeed ? segments[2] : segments[3]);
+  const filename = parsePathSegment(isFeed ? segments[3] : segments[4]);
+  const version = isGeneration ? parsePathSegment(segments[2]) : null;
+  if (
+    !channel || !VELOPACK_CHANNELS.has(channel) || !filename || !isSafeVelopackFilename(filename) ||
+    (isGeneration && (!version || !isSafeReleaseVersion(version)))
+  ) {
+    return json({ error: 'invalid_request' }, 400);
+  }
+
+  const key = isGeneration
+    ? `v2/generations/${version}/${channel}/${filename}`
+    : `v2/velopack/${channel}/${filename}`;
+  const object = await env.RELEASES.get(key);
+  if (!object) return json({ error: 'not_found' }, 404);
+
+  if (request.headers.get('if-none-match') === object.httpEtag) {
+    return new Response(null, { status: 304, headers: { etag: object.httpEtag, 'cache-control': 'no-store' } });
+  }
+  const headers = new Headers();
+  object.writeHttpMetadata(headers);
+  headers.set('content-type', object.httpMetadata?.contentType ?? 'application/octet-stream');
+  headers.set('content-length', String(object.size));
+  headers.set('etag', object.httpEtag);
+  return new Response(request.method === 'HEAD' ? null : object.body, { headers });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname.startsWith('/v2/velopack/') || url.pathname.startsWith('/v2/generations/')) {
+      return request.method === 'GET' || request.method === 'HEAD'
+        ? handleVelopackStatic(request, env, url)
+        : json({ error: 'not_found' }, 404);
+    }
     if (url.pathname.startsWith('/v2/electron/releases/')) {
       return request.method === 'GET' || request.method === 'HEAD'
         ? handleElectronArtifact(url)
