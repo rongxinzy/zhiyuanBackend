@@ -31,9 +31,22 @@ class FakeReleases {
   }
 }
 
-function environment(objects: Record<string, string>): { env: Env; releases: FakeReleases } {
+class FakeTelemetry {
+  readonly points: AnalyticsEngineDataPoint[] = [];
+
+  writeDataPoint(point?: AnalyticsEngineDataPoint): void {
+    if (point) this.points.push(point);
+  }
+}
+
+function environment(objects: Record<string, string>): {
+  env: Env;
+  releases: FakeReleases;
+  telemetry: FakeTelemetry;
+} {
   const releases = new FakeReleases(objects);
-  return { env: { RELEASES: releases } as unknown as Env, releases };
+  const telemetry = new FakeTelemetry();
+  return { env: { RELEASES: releases, TELEMETRY: telemetry } as unknown as Env, releases, telemetry };
 }
 
 function signedManifest(target: Target): Record<string, unknown> {
@@ -268,5 +281,63 @@ describe('update Worker dual protocol', () => {
     assert.equal(traversal.status, 400);
     assert.equal(write.status, 404);
     assert.deepEqual(releases.reads, [`v2/velopack/${channel}/${filename}`]);
+  });
+
+  it('records valid telemetry events in Analytics Engine and rejects malformed payloads', async () => {
+    const { env, telemetry } = environment({});
+
+    const ok = await fetchUpdate('https://updates.example/v1/telemetry', env, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        event: 'update_failed',
+        installId: '550e8400-e29b-41d4-a716-446655440000',
+        version: '2026.12.16-build.1',
+        platform: 'darwin',
+        arch: 'arm64',
+        edition: 'lite',
+        channel: 'stable',
+        detail: 'download',
+      }),
+    });
+    const wrongMethod = await fetchUpdate('https://updates.example/v1/telemetry', env);
+    const badEvent = await fetchUpdate('https://updates.example/v1/telemetry', env, {
+      method: 'POST',
+      body: JSON.stringify({
+        event: 'unknown_event',
+        installId: '550e8400-e29b-41d4-a716-446655440000',
+        version: '2026.12.16-build.1',
+        platform: 'darwin',
+        arch: 'arm64',
+        edition: 'lite',
+        channel: 'stable',
+      }),
+    });
+    const tooLarge = await fetchUpdate('https://updates.example/v1/telemetry', env, {
+      method: 'POST',
+      body: 'x'.repeat(2049),
+    });
+
+    assert.equal(ok.status, 204);
+    assert.equal(ok.headers.get('cache-control'), 'no-store');
+    assert.equal(wrongMethod.status, 405);
+    assert.equal(badEvent.status, 400);
+    assert.equal(tooLarge.status, 413);
+    assert.deepEqual(telemetry.points, [
+      {
+        indexes: ['550e8400-e29b-41d4-a716-446655440000'],
+        blobs: [
+          'update_failed',
+          '2026.12.16-build.1',
+          'darwin',
+          'arm64',
+          'lite',
+          'stable',
+          'download',
+          'unknown',
+        ],
+        doubles: [1],
+      },
+    ]);
   });
 });

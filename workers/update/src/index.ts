@@ -19,6 +19,9 @@ const VELOPACK_CHANNELS = new Set([
   'osx-x64-lite-rehearsal-beta', 'osx-x64-lite-rehearsal-stable',
 ]);
 const VELOPACK_EXTENSIONS = new Set(['json', 'nupkg', 'exe', 'pkg', 'txt']);
+const TELEMETRY_EVENTS = new Set(['app_start', 'update_applied', 'update_failed']);
+const TELEMETRY_MAX_BODY_BYTES = 2048;
+const SAFE_TELEMETRY_TOKEN = /^[A-Za-z0-9._+-]{1,64}$/;
 const ARTIFACT_EXTENSIONS = new Set(['appimage', 'blockmap', 'deb', 'dmg', 'exe', 'zip']);
 const ELECTRON_TARGETS = new Map<string, ReadonlySet<string>>([
   ['win32:x64:lite', new Set(['latest.yml'])],
@@ -370,9 +373,77 @@ async function handleVelopackStatic(request: Request, env: Env, url: URL): Promi
   return new Response(request.method === 'HEAD' ? null : object.body, { headers });
 }
 
+async function handleTelemetry(request: Request, env: Env): Promise<Response> {
+  if (request.method !== 'POST') {
+    return json({ error: 'method_not_allowed' }, 405);
+  }
+  const declaredLength = Number(request.headers.get('content-length') ?? 0);
+  if (Number.isFinite(declaredLength) && declaredLength > TELEMETRY_MAX_BODY_BYTES) {
+    return json({ error: 'payload_too_large' }, 413);
+  }
+
+  let rawBody: string;
+  try {
+    rawBody = await request.text();
+  } catch {
+    return json({ error: 'invalid_request' }, 400);
+  }
+  if (rawBody.length > TELEMETRY_MAX_BODY_BYTES) {
+    return json({ error: 'payload_too_large' }, 413);
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(rawBody);
+  } catch {
+    return json({ error: 'invalid_request' }, 400);
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return json({ error: 'invalid_request' }, 400);
+  }
+
+  const body = parsed as Record<string, unknown>;
+  const event = typeof body.event === 'string' ? body.event : '';
+  const installId = typeof body.installId === 'string' ? body.installId : '';
+  const version = typeof body.version === 'string' ? body.version : '';
+  const platform = typeof body.platform === 'string' ? body.platform : '';
+  const arch = typeof body.arch === 'string' ? body.arch : '';
+  const edition = typeof body.edition === 'string' ? body.edition : '';
+  const channel = typeof body.channel === 'string' ? body.channel : '';
+  const detail = typeof body.detail === 'string' ? body.detail.trim().slice(0, 64) : '';
+
+  if (
+    !TELEMETRY_EVENTS.has(event) ||
+    !SAFE_TELEMETRY_TOKEN.test(installId) ||
+    !SAFE_TELEMETRY_TOKEN.test(version) ||
+    !PLATFORMS.has(platform) ||
+    !ARCHITECTURES.has(arch) ||
+    !VARIANTS.has(edition) ||
+    !CHANNELS.has(channel) ||
+    (detail && !SAFE_TELEMETRY_TOKEN.test(detail))
+  ) {
+    return json({ error: 'invalid_request' }, 400);
+  }
+
+  const country = typeof request.cf?.country === 'string' ? request.cf.country : 'unknown';
+  env.TELEMETRY?.writeDataPoint({
+    indexes: [installId],
+    blobs: [event, version, platform, arch, edition, channel, detail, country],
+    doubles: [1],
+  });
+
+  return new Response(null, {
+    status: 204,
+    headers: { 'cache-control': 'no-store' },
+  });
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
+    if (url.pathname === '/v1/telemetry') {
+      return handleTelemetry(request, env);
+    }
     if (url.pathname.startsWith('/v2/velopack/') || url.pathname.startsWith('/v2/generations/')) {
       return request.method === 'GET' || request.method === 'HEAD'
         ? handleVelopackStatic(request, env, url)
