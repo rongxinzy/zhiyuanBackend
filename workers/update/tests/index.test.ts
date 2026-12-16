@@ -232,6 +232,21 @@ describe('update Worker dual protocol', () => {
     ]);
   });
 
+  it('serves all isolated rehearsal channels without exposing unknown channels', async () => {
+    for (const base of ['win-x64-lite', 'win-x64-cuda', 'osx-arm64-lite', 'osx-x64-lite']) {
+      for (const suffix of ['beta', 'stable']) {
+        const channel = `${base}-rehearsal-${suffix}`;
+        const filename = `releases.${channel}.json`;
+        const { env } = environment({ [`v2/velopack/${channel}/${filename}`]: '{"Assets":[]}' });
+        const response = await fetchUpdate(`https://updates.example/v2/velopack/${channel}/${filename}`, env);
+        assert.equal(response.status, 200);
+      }
+    }
+    const { env } = environment({});
+    const response = await fetchUpdate('https://updates.example/v2/velopack/win-x64-lite-other-beta/releases.json', env);
+    assert.equal(response.status, 400);
+  });
+
   it('serves Velopack packages and rejects unknown channels, traversal, and writes', async () => {
     const channel = 'win-x64-cuda-stable';
     const filename = 'ZhiYuanAgent-2026.12.15-build.5-full.nupkg';

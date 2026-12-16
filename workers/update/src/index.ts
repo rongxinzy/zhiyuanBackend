@@ -13,6 +13,10 @@ const VELOPACK_CHANNELS = new Set([
   'win-x64-cuda-beta', 'win-x64-cuda-stable',
   'osx-arm64-lite-beta', 'osx-arm64-lite-stable',
   'osx-x64-lite-beta', 'osx-x64-lite-stable',
+  'win-x64-lite-rehearsal-beta', 'win-x64-lite-rehearsal-stable',
+  'win-x64-cuda-rehearsal-beta', 'win-x64-cuda-rehearsal-stable',
+  'osx-arm64-lite-rehearsal-beta', 'osx-arm64-lite-rehearsal-stable',
+  'osx-x64-lite-rehearsal-beta', 'osx-x64-lite-rehearsal-stable',
 ]);
 const VELOPACK_EXTENSIONS = new Set(['json', 'nupkg', 'exe', 'pkg', 'txt']);
 const ARTIFACT_EXTENSIONS = new Set(['appimage', 'blockmap', 'deb', 'dmg', 'exe', 'zip']);
