@@ -3,6 +3,7 @@
 // Runtime types generated with workerd@1.20260722.1 2026-07-28 
 interface __BaseEnv_Env {
 	RELEASES: R2Bucket;
+	TELEMETRY: AnalyticsEngineDataset;
 }
 declare namespace Cloudflare {
 	interface GlobalProps {
