@@ -32,19 +32,16 @@ test('real Durable Object RPC honors affinity, health, quota and selection exclu
   const http = await worker.fetch('/http');
   assert.equal(http.status, 200, await http.clone().text());
   assert.deepEqual(await http.json(), {
-    first: 200,
-    second: 200,
-    busy: 503,
-    retryAfter: '2',
-    remaining: '8',
-    chatCalls: ['@cf/test/primary', '@cf/test/fallback', '@cf/test/fallback'],
-    workCalls: ['@cf/test/primary', '@cf/test/fallback'],
-    rejected: 400,
-    storedModel: '@cf/test/fallback',
-    recovery: Array.from({ length: 3 }, () => ({
-      status: 200,
-      calls: ['@cf/test/primary', '@cf/test/fallback'],
-      content: 'hello',
-    })),
+    health: 200,
+    models: 410,
+    modelsCode: 'feature_retired',
+    chat: 410,
+    chatCode: 'feature_retired',
+    work: 410,
+    workCode: 'feature_retired',
+    upstreamCalls: 0,
+    authCalls: 0,
+    dbCalls: 0,
+    kvCalls: 0,
   });
 });

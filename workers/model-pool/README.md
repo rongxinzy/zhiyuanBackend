@@ -1,6 +1,8 @@
 # ZhiYuan Model Pool infrastructure
 
-This directory owns the Cloudflare resources for the ZhiYuan Model Pool business layer. The Worker validates desktop access tokens through the community authentication Worker's private `AuthService` Service Binding; no signing key or public introspection endpoint is duplicated here.
+> **Retired (`410 Gone`)**: The built-in `zhiyuan-free` model has been retired alongside `POST /v1/auth/guest` in `workers/community-auth`. `GET /v1/models`, `GET /v1/models/:id`, `POST /v1/chat/completions`, `POST /v1/completions`, and `POST /v1/responses` immediately return HTTP `410 Gone` with an OpenAI-compatible `{ "error": { "code": "feature_retired", "type": "invalid_request_error", "param": null, "message": "..." } }` response without calling any upstream providers (TokenRouter, OpenRouter, Agens, Groq, Kimi, or Cloudflare Workers AI) or touching auth/D1/KV/Durable Object state. `GET /health` remains active. Users should configure their own API key (BYOK) or a local model in the desktop app.
+
+This directory owns the Cloudflare resources for the ZhiYuan Model Pool business layer. The `UserQuota` and `ProviderPool` Durable Object classes remain exported to preserve existing Cloudflare Durable Object bindings without requiring destructive migrations.
 
 ## Environments
 
@@ -84,7 +86,7 @@ D1 marks `zhiyuan-free` active, records `free-chat-openai` and `free-work-openai
 
 For a staging operator smoke test, store the bearer token in `workers/model-pool/.test-token` with file mode `0600`. The path is ignored by Git. Rotate the staging `MODEL_POOL_TEST_TOKEN` secret whenever this local token is replaced. Production smoke tests use a real desktop access token.
 
-`npm run smoke:model-pool:staging` verifies health, unsigned-request rejection, guest token issuance, guest model access and inference, the authenticated logical-model list, non-streaming inference, required tool calling, streaming termination, logical-model rewriting, and token usage. Override the endpoint, account endpoint, or token path with `-- --base-url <url> --auth-base-url <url> --token-file <path>`. Add `--guest-only` when validating production without a signed-in user's token file.
+`npm run smoke:model-pool:staging` verifies `GET /health` (`200 OK`) and confirms that `POST /v1/auth/guest`, `GET /v1/models`, and `POST /v1/chat/completions` return `410 Gone` with `error.code === "feature_retired"`. Override the endpoint or account endpoint with `-- --base-url <url> --auth-base-url <url>`.
 
 ## AI Gateway boundary
 
