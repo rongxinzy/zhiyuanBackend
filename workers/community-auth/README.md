@@ -11,7 +11,7 @@ This Worker is the official optional account boundary for the open-source deskto
 - `POST /v1/auth/authorize` — creates a short-lived desktop PKCE authorization request
 - `POST /v1/auth/token` — exchanges a one-time authorization code and PKCE verifier
 - `POST /v1/auth/refresh` — rotates a refresh token
-- `POST /v1/auth/guest` — issues a short-lived token for a desktop installation UUID
+- `POST /v1/auth/guest` — **retired**; immediately returns `410 Gone` (`error.code: "feature_retired"`) without issuing tokens or touching rate-limit/D1 state
 
 The challenge body is JSON:
 
@@ -26,7 +26,7 @@ Successful requests return `202` with a challenge ID. Codes expire after 10 minu
 
 `verify` accepts `{ "code": "123456" }`. A challenge is single-use, expires after 10 minutes, and locks after five unsuccessful attempts. When it belongs to a valid authorization request, verification creates the account if needed and returns a 60-second, one-time authorization code through the allowlisted desktop callback. Refresh tokens are stored only as HMAC digests in D1 and are rotated on use.
 
-Guest token requests contain `{ "installation_id": "<uuid>" }`. The desktop generates and persists this random identifier; it is not derived from hardware. The Worker returns a 15-minute access token scoped to a `guest:<uuid>` identity, with no email or account privileges. A dedicated source-IP rate-limit binding provides best-effort abuse control.
+`POST /v1/auth/guest` has been retired alongside the built-in `zhiyuan-free` model. Requests immediately receive HTTP `410 Gone` with `{ "error": { "code": "feature_retired", "message": "..." } }` without issuing JWTs or accessing D1/rate-limit bindings. Users should configure their own API key (BYOK) or a local model in the desktop app.
 
 ## Internal authentication
 
