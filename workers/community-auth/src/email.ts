@@ -1,3 +1,5 @@
+import { DEFAULT_LOCALE, type Locale } from './locale.ts';
+
 export interface ResendMessage {
   from: string;
   to: string;
@@ -26,7 +28,22 @@ export class ResendError extends Error {
   }
 }
 
-export function buildLoginEmail(from: string, to: string, code: string): ResendMessage {
+export function buildLoginEmail(
+  from: string,
+  to: string,
+  code: string,
+  locale: Locale = DEFAULT_LOCALE,
+): ResendMessage {
+  if (locale === 'en') {
+    return {
+      from,
+      to,
+      subject: 'Your Zhiyuan verification code',
+      text: `Your Zhiyuan verification code is: ${code}\n\nThis code expires in 10 minutes. If you did not request this, you can safely ignore this email.`,
+      html: `<div style="font-family:system-ui,-apple-system,sans-serif;line-height:1.6;color:#171717"><p>Your Zhiyuan verification code is:</p><p style="font-size:30px;font-weight:700;letter-spacing:8px;margin:20px 0">${code}</p><p style="color:#666">This code expires in 10 minutes. If you did not request this, you can safely ignore this email.</p></div>`,
+    };
+  }
+
   return {
     from,
     to,

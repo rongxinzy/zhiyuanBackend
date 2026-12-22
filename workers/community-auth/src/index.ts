@@ -1,7 +1,9 @@
 import { generateChallengeId, generateLoginCode, keyedDigest } from './crypto.ts';
 import { isChallengeId, isLoginCode, verifyEmailChallenge } from './challenge.ts';
 import { buildLoginEmail, ResendError, sendWithResend } from './email.ts';
-import { LOGIN_CSS, LOGIN_JS, loginPage } from './login-page.ts';
+import { localeQueryValue, normalizeLocale, resolveLocale } from './locale.ts';
+import { LOGIN_COPY } from './login-copy.ts';
+import { LOGIN_CSS, LOGIN_JS, loginPage, type LoginPageOptions } from './login-page.ts';
 import {
   completeAuthorization,
   createAuthorizationRequest,
@@ -26,6 +28,7 @@ interface ChallengeRequest {
   email?: unknown;
   turnstile_token?: unknown;
   authorization_request_id?: unknown;
+  locale?: unknown;
 }
 
 interface VerificationRequest {
@@ -66,13 +69,14 @@ function asset(content: string, contentType: string): Response {
   });
 }
 
-function page(sitekey: string, initialStatus?: string, authorizationRequestId?: string): Response {
-  return new Response(loginPage(sitekey, initialStatus, authorizationRequestId), {
+function page(sitekey: string, options: LoginPageOptions = {}): Response {
+  return new Response(loginPage(sitekey, options), {
     headers: {
       'cache-control': 'no-store',
       'content-security-policy': "default-src 'none'; base-uri 'none'; connect-src 'self' https://challenges.cloudflare.com; frame-src https://challenges.cloudflare.com; frame-ancestors 'none'; img-src 'self' data:; script-src 'self' https://challenges.cloudflare.com; style-src 'self'",
       'content-type': 'text/html; charset=UTF-8',
       'referrer-policy': 'no-referrer',
+      vary: 'Accept-Language',
       'x-content-type-options': 'nosniff',
     },
   });
@@ -92,11 +96,17 @@ async function parseRequest(request: Request): Promise<Record<string, unknown> |
   }
 }
 
-async function createChallenge(request: Request, env: Env): Promise<Response> {
+async function createChallenge(request: Request, env: Env, url: URL): Promise<Response> {
   const requestBody = (await parseRequest(request)) as ChallengeRequest | null;
   const email = normalizeEmail(requestBody?.email);
   const turnstileToken = typeof requestBody?.turnstile_token === 'string' ? requestBody.turnstile_token : '';
   if (!email || !turnstileToken) return json({ error: 'invalid_request' }, 400);
+
+  const locale = resolveLocale({
+    bodyLocale: requestBody?.locale,
+    queryLang: url.searchParams.get('lang'),
+    acceptLanguage: request.headers.get('accept-language'),
+  });
 
   const authorizationRequestId = requestBody?.authorization_request_id;
   if (authorizationRequestId !== undefined) {
@@ -171,7 +181,7 @@ async function createChallenge(request: Request, env: Env): Promise<Response> {
     const result = await sendWithResend(
       env.RESEND_API_KEY,
       `login-code/${challengeId}`,
-      buildLoginEmail(env.LOGIN_EMAIL_FROM, email, code),
+      buildLoginEmail(env.LOGIN_EMAIL_FROM, email, code, locale),
     );
     await env.AUTH_DB.prepare(
       "UPDATE email_challenges SET delivery_status = 'sent', resend_message_id = ?, sent_at = ? WHERE id = ?",
@@ -225,11 +235,23 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
     return json({ ok: true, service: 'zhiyuan-community-auth' });
   }
   if (request.method === 'GET' && (url.pathname === '/' || url.pathname === '/login')) {
+    const locale = resolveLocale({
+      queryLang: url.searchParams.get('lang'),
+      acceptLanguage: request.headers.get('accept-language'),
+    });
     const authorizationRequestId = url.searchParams.get('request');
     if (authorizationRequestId && !(await validateAuthorizationRequest(env.AUTH_DB, authorizationRequestId, Math.floor(Date.now() / 1000)))) {
-      return page(env.TURNSTILE_SITEKEY, '登录请求已过期，请从知远桌面端重新发起登录。');
+      return page(env.TURNSTILE_SITEKEY, {
+        initialStatus: LOGIN_COPY[locale].expiredAuthorizationRequest,
+        locale,
+        requestUrl: url,
+      });
     }
-    return page(env.TURNSTILE_SITEKEY, undefined, authorizationRequestId ?? undefined);
+    return page(env.TURNSTILE_SITEKEY, {
+      authorizationRequestId: authorizationRequestId ?? undefined,
+      locale,
+      requestUrl: url,
+    });
   }
   if (request.method === 'GET' && url.pathname === '/assets/zhiyuan-wordmark-light.svg') {
     return env.ASSETS.fetch(new Request(new URL('/zhiyuan-wordmark-light.svg', request.url), request));
@@ -237,13 +259,18 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
   if (request.method === 'GET' && url.pathname === '/assets/login.css') return asset(LOGIN_CSS, 'text/css; charset=UTF-8');
   if (request.method === 'GET' && url.pathname === '/assets/login.js') return asset(LOGIN_JS, 'text/javascript; charset=UTF-8');
   if (request.method === 'POST' && url.pathname === '/v1/auth/email/challenges') {
-    return createChallenge(request, env);
+    return createChallenge(request, env, url);
   }
   if (request.method === 'POST' && url.pathname === '/v1/auth/authorize') {
-    const input = (await parseRequest(request)) as AuthorizationInput | null;
+    const rawInput = await parseRequest(request);
+    const input = rawInput as AuthorizationInput | null;
     if (!validateAuthorizationInput(input)) return json({ error: 'invalid_authorization_request' }, 400);
     const requestId = await createAuthorizationRequest(env.AUTH_DB, input, Math.floor(Date.now() / 1000));
-    return json({ login_url: `https://account.rongxzyai.com/login?request=${encodeURIComponent(requestId)}` }, 201);
+    const explicitLocale = normalizeLocale(rawInput?.locale) ?? normalizeLocale(url.searchParams.get('lang'));
+    const loginUrl = new URL('https://account.rongxzyai.com/login');
+    loginUrl.searchParams.set('request', requestId);
+    if (explicitLocale) loginUrl.searchParams.set('lang', localeQueryValue(explicitLocale));
+    return json({ login_url: loginUrl.toString() }, 201);
   }
   if (request.method === 'POST' && url.pathname === '/v1/auth/token') {
     const input = (await parseRequest(request)) as TokenInput | null;
