@@ -1,0 +1,190 @@
+name: Auto-merge PR
+
+on:
+  pull_request:
+    types:
+      - opened
+      - synchronize
+      - reopened
+      - ready_for_review
+  workflow_run:
+    workflows:
+      - Check provider relays
+    types:
+      - completed
+
+permissions:
+  contents: write
+  pull-requests: write
+  checks: read
+  statuses: read
+
+concurrency:
+  group: auto-merge-${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: Auto-merge pull request
+    if: >-
+      (
+        github.event_name == 'pull_request' &&
+        github.event.pull_request.head.repo.full_name == github.repository &&
+        !github.event.pull_request.draft
+      ) || (
+        github.event_name == 'workflow_run' &&
+        github.event.workflow_run.event == 'pull_request' &&
+        github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.head_repository.full_name == github.repository
+      )
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Enable auto-merge or squash-merge after checks pass
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          PR_NUMBER: ${{ github.event.pull_request.number || github.event.workflow_run.pull_requests[0].number || '' }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.event.workflow_run.head_sha || '' }}
+        run: |
+          set -euo pipefail
+
+          # Resolve PR number if triggered via workflow_run and pull_requests array was empty
+          if [[ -z "$PR_NUMBER" && -n "$HEAD_SHA" ]]; then
+            PR_NUMBER=$(
+              gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/pulls" \
+                --jq "[.[] | select(.state == \"open\" and .draft == false and .head.repo.full_name == \"${GITHUB_REPOSITORY}\" and .head.sha == \"${HEAD_SHA}\")][0].number // empty"
+            )
+          fi
+
+          if [[ -z "$PR_NUMBER" || -z "$HEAD_SHA" ]]; then
+            echo "No eligible open same-repository pull request found; skipping."
+            exit 0
+          fi
+
+          verify_pr_eligible() {
+            local pr_json state draft head_repo current_sha mergeable
+            pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+            state=$(jq -r '.state' <<<"$pr_json")
+            draft=$(jq -r '.draft' <<<"$pr_json")
+            head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")
+            current_sha=$(jq -r '.head.sha' <<<"$pr_json")
+            mergeable=$(jq -r 'if .mergeable == null then "unknown" else (.mergeable | tostring) end' <<<"$pr_json")
+
+            if [[ "$state" != "open" ]]; then
+              echo "PR #${PR_NUMBER} is no longer open (state=${state}); skipping."
+              return 1
+            fi
+            if [[ "$draft" == "true" ]]; then
+              echo "PR #${PR_NUMBER} is a draft; skipping."
+              return 1
+            fi
+            if [[ "$head_repo" != "$GITHUB_REPOSITORY" ]]; then
+              echo "PR #${PR_NUMBER} head repo (${head_repo}) is not ${GITHUB_REPOSITORY}; refusing to merge."
+              return 1
+            fi
+            if [[ "$current_sha" != "$HEAD_SHA" ]]; then
+              echo "PR #${PR_NUMBER} head SHA changed (${HEAD_SHA} -> ${current_sha}); skipping stale run."
+              return 1
+            fi
+            if [[ "$mergeable" == "false" ]]; then
+              echo "PR #${PR_NUMBER} has merge conflicts; skipping."
+              return 1
+            fi
+            return 0
+          }
+
+          if ! verify_pr_eligible; then
+            exit 0
+          fi
+
+          # Prefer GitHub native auto-merge so branch protection and required checks are enforced
+          set +e
+          auto_output=$(
+            gh pr merge "$PR_NUMBER" \
+              --repo "$GITHUB_REPOSITORY" \
+              --auto \
+              --squash \
+              --match-head-commit "$HEAD_SHA" 2>&1
+          )
+          auto_status=$?
+          set -e
+
+          if [[ "$auto_status" -eq 0 ]]; then
+            echo "$auto_output"
+            exit 0
+          fi
+
+          echo "gh pr merge --auto exited with ${auto_status}: ${auto_output}"
+
+          # Only fall back to direct squash merge when --auto is rejected because no branch
+          # protection requirements block the PR (e.g. "Pull request is in clean status" or
+          # "Protected branch rules not configured").
+          if ! grep -Eqi 'clean status|protected branch rules|no required' <<<"$auto_output"; then
+            echo "::warning::Unable to enable auto-merge for PR #${PR_NUMBER}; not falling back."
+            exit "$auto_status"
+          fi
+
+          # Give co-triggered pull_request workflows time to register their check runs
+          if [[ "$EVENT_NAME" == "pull_request" ]]; then
+            sleep 10
+          fi
+
+          # Poll until all other check runs and commit statuses for HEAD_SHA complete
+          max_attempts=40
+          attempt=0
+          while (( attempt < max_attempts )); do
+            attempt=$((attempt + 1))
+
+            check_runs_json=$(
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/check-runs" \
+                --jq '.check_runs[]' |
+                jq -s --arg run_id "$GITHUB_RUN_ID" \
+                  '[.[] | select(((.details_url // "") | contains("/actions/runs/" + $run_id + "/")) | not)]'
+            )
+
+            statuses_json=$(
+              gh api "repos/${GITHUB_REPOSITORY}/commits/${HEAD_SHA}/status" \
+                --jq '.statuses'
+            )
+
+            failed_checks=$(
+              jq -r '[.[] | select(.status == "completed" and (.conclusion != "success" and .conclusion != "neutral" and .conclusion != "skipped")) | "\(.name) (\(.conclusion // "unknown"))"] | join(", ")' <<<"$check_runs_json"
+            )
+            failed_statuses=$(
+              jq -r '[.[] | select(.state == "failure" or .state == "error") | "\(.context) (\(.state))"] | join(", ")' <<<"$statuses_json"
+            )
+
+            if [[ -n "$failed_checks" || -n "$failed_statuses" ]]; then
+              echo "Skipping merge for PR #${PR_NUMBER} because checks failed: ${failed_checks}${failed_checks:+ }${failed_statuses}"
+              exit 0
+            fi
+
+            pending_checks=$(
+              jq -r '[.[] | select(.status != "completed") | "\(.name) (\(.status))"] | join(", ")' <<<"$check_runs_json"
+            )
+            pending_statuses=$(
+              jq -r '[.[] | select(.state == "pending") | "\(.context) (pending)"] | join(", ")' <<<"$statuses_json"
+            )
+
+            if [[ -z "$pending_checks" && -z "$pending_statuses" ]]; then
+              echo "All checks for PR #${PR_NUMBER} (${HEAD_SHA}) have succeeded."
+              break
+            fi
+
+            echo "Waiting for checks (${attempt}/${max_attempts}): ${pending_checks}${pending_checks:+ }${pending_statuses}"
+            if (( attempt == max_attempts )); then
+              echo "Checks are still pending after waiting; deferring merge."
+              exit 0
+            fi
+            sleep 15
+          done
+
+          if ! verify_pr_eligible; then
+            exit 0
+          fi
+
+          gh pr merge "$PR_NUMBER" \
+            --repo "$GITHUB_REPOSITORY" \
+            --squash \
+            --match-head-commit "$HEAD_SHA"
