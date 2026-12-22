@@ -9,7 +9,7 @@ The `kimi` pool stays in its existing workload position. `vercel-default` is a n
 Run `npm run test:kimi-relay`, `npm run test:model-pool`, and `npm run check:model-pool` before deployment. `node services/kimi-relay/deploy.mjs` uploads four explicit files. Supply these environment variables as paths/identifiers, never secret values:
 
 - `VERCEL_TOKEN_FILE`: Vercel management token file.
-- `RELAY_TOKEN_FILE`: existing private internal token file; production uses `/Users/krli/.config/zhiyuan-model-pool/kimi-relay.token`.
+- `RELAY_TOKEN_FILE`: existing private internal token file (for example, `~/.config/zhiyuan-model-pool/kimi-relay.token`).
 - `KIMI_KEY_FILE`: supplier credential file.
 - `VERCEL_TEAM_ID`: target team.
 - `DEPLOYMENT_STATE_FILE`: private deployment metadata output path.

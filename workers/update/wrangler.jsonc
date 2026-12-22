@@ -22,6 +22,9 @@
       "dataset": "zhiyuan_telemetry"
     }
   ],
+  "vars": {
+    "DOWNLOADS_ORIGIN": "https://downloads.rongxzyai.com"
+  },
   "observability": {
     "enabled": true,
     "head_sampling_rate": 1

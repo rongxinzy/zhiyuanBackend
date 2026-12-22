@@ -7,7 +7,19 @@ const VARIANTS = new Set([
   'lite', 'full', 'default', 'deb', 'appimage',
   'cpu', 'cuda', 'deb-cpu', 'deb-cuda', 'appimage-cpu', 'appimage-cuda',
 ]);
-const DOWNLOADS_ORIGIN = 'https://downloads.rongxzyai.com';
+const DEFAULT_DOWNLOADS_ORIGIN = 'https://downloads.rongxzyai.com';
+
+function resolveDownloadsOrigin(origin?: string): string {
+  const candidate = typeof origin === 'string' ? origin.trim() : '';
+  if (!candidate) return DEFAULT_DOWNLOADS_ORIGIN;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.origin;
+  } catch {
+    // Fall back to the production default when the configured origin is malformed.
+  }
+  return DEFAULT_DOWNLOADS_ORIGIN;
+}
 const VELOPACK_CHANNELS = new Set([
   'win-x64-lite-beta', 'win-x64-lite-stable',
   'win-x64-cuda-beta', 'win-x64-cuda-stable',
@@ -292,7 +304,7 @@ async function handleElectronFeed(request: Request, env: Env, url: URL): Promise
   }
 }
 
-function handleElectronArtifact(url: URL): Response {
+function handleElectronArtifact(url: URL, env: Env): Response {
   const segments = url.pathname.split('/').filter(Boolean);
   // /v2/electron/releases/<version>/<platform>/<arch>/<variant>/<artifact>
   if (segments.length !== 8) return json({ error: 'not_found' }, 404);
@@ -322,7 +334,7 @@ function handleElectronArtifact(url: URL): Response {
   const target = `${platform}-${arch}-${variant}`;
   const location = new URL(
     `/releases/${encodeURIComponent(version)}/${encodeURIComponent(target)}/${encodeURIComponent(filename)}`,
-    DOWNLOADS_ORIGIN,
+    resolveDownloadsOrigin(env.DOWNLOADS_ORIGIN),
   );
   return new Response(null, {
     status: 307,
@@ -451,7 +463,7 @@ export default {
     }
     if (url.pathname.startsWith('/v2/electron/releases/')) {
       return request.method === 'GET' || request.method === 'HEAD'
-        ? handleElectronArtifact(url)
+        ? handleElectronArtifact(url, env)
         : json({ error: 'not_found' }, 404);
     }
     if (request.method !== 'GET') return json({ error: 'not_found' }, 404);

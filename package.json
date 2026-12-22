@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "check": "node ./node_modules/typescript/bin/tsc --noEmit",
+    "test:anysearch": "node --experimental-strip-types --test tests/*.test.ts",
     "check:update": "node ./node_modules/typescript/bin/tsc --project workers/update/tsconfig.json --noEmit",
     "test:update": "node --experimental-strip-types --test workers/update/tests/*.test.ts",
     "check:catalog": "node ./node_modules/typescript/bin/tsc --project workers/model-catalog/tsconfig.json --noEmit",

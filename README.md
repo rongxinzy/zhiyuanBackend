@@ -31,7 +31,7 @@ Cloudflare Workers and Vercel relay services powering the [**ZhiYuan Agent (`ron
 
 | Service | Path / Config | Custom Domain | Purpose | Documentation | Check / Test / Deploy Scripts |
 | --- | --- | --- | --- | --- | --- |
-| **AnySearch Gateway** (`zhiyuan-anysearch-gateway`) | [`wrangler.jsonc`](wrangler.jsonc) · [`src/`](src/) | `search.rongxzyai.com` | Authenticated web-search gateway with AES-GCM encrypted D1 key pool and slot leasing | [AnySearch Gateway](#anysearch-gateway) (below) | `npm run types`, `npm run check`, `npm run deploy` |
+| **AnySearch Gateway** (`zhiyuan-anysearch-gateway`) | [`wrangler.jsonc`](wrangler.jsonc) · [`src/`](src/) | `search.rongxzyai.com` | Authenticated web-search gateway with `AuthService` + legacy dual-auth, Cloudflare rate limiting, and AES-GCM encrypted D1 key pool | [AnySearch Gateway](#anysearch-gateway) (below) | `npm run types`, `npm run check`, `npm run test:anysearch`, `npm run deploy` |
 | **Community Auth** (`zhiyuan-community-auth`) | [`workers/community-auth/`](workers/community-auth/) | `account.rongxzyai.com` | Passwordless email OTP + Turnstile + PKCE desktop login and internal `AuthService` binding (`POST /v1/auth/guest` retired, `410 Gone`) | [`workers/community-auth/README.md`](workers/community-auth/README.md) | `npm run types:community-auth`, `npm run check:community-auth`, `npm run test:community-auth`, `npm run deploy:community-auth` |
 | **Model Catalog** (`zhiyuan-model-catalog`) | [`workers/model-catalog/`](workers/model-catalog/) | `models.rongxzyai.com` | Read-oriented ModelScope GGUF catalog, device-fit metadata, D1/Queue sync, and static catalog release feed | [`workers/model-catalog/README.md`](workers/model-catalog/README.md) | `npm run types:catalog`, `npm run check:catalog`, `npm run deploy:catalog` |
 | **Model Pool** (`zhiyuan-model-pool`) | [`workers/model-pool/`](workers/model-pool/) | `model.rongxzyai.com` | **Retired** built-in `zhiyuan-free` gateway (`410 Gone`, `feature_retired` on `/v1/models` and `/v1/chat/completions`); `GET /health` remains active | [`workers/model-pool/README.md`](workers/model-pool/README.md) | `npm run types:model-pool`, `npm run check:model-pool`, `npm run test:model-pool`, `npm run migrate:model-pool`, `npm run deploy:model-pool` |
@@ -64,6 +64,7 @@ npm run check:model-pool
 npm run check:community-auth
 
 # Run unit and contract tests
+npm run test:anysearch
 npm run test:update
 npm run test:model-pool
 npm run test:community-auth
@@ -84,14 +85,28 @@ npm run migrate:model-pool
 npm run smoke:model-pool:staging
 ```
 
+## Self-Hosting
+
+To deploy `zhiyuanBackend` to your own Cloudflare account:
+
+1. Copy the template Wrangler configurations and fill in your own D1, KV, R2, Turnstile, and custom domain values:
+   - `wrangler.example.jsonc` → `wrangler.jsonc`
+   - `workers/community-auth/wrangler.example.jsonc` → `workers/community-auth/wrangler.jsonc`
+   - `workers/model-pool/wrangler.example.jsonc` → `workers/model-pool/wrangler.jsonc`
+   - `workers/model-catalog/wrangler.example.jsonc` → `workers/model-catalog/wrangler.jsonc`
+   - `workers/model-catalog/wrangler.feed.example.jsonc` → `workers/model-catalog/wrangler.feed.jsonc`
+   - `workers/update/wrangler.example.jsonc` → `workers/update/wrangler.jsonc`
+2. Review [`.env.example`](.env.example) for the complete list of Worker secrets, `vars` (`AUTH_PUBLIC_ORIGIN`, `DOWNLOADS_ORIGIN`, etc.), and relay deployment variables, and configure Worker secrets with `wrangler secret put`.
+3. For GitHub Actions deployments (`.github/workflows/deploy-workers.yml`), configure the `CLOUDFLARE` API token secret and optionally `CLOUDFLARE_ACCOUNT_ID` as a repository secret or variable (optional when the API token is scoped to a single account).
+
 ## AnySearch Gateway
 
-The root Worker (`wrangler.jsonc` / `src/`) exposes an authenticated AnySearch endpoint to ZhiYuan Agents. Each stored AnySearch key is one independent account and one flat pool member. Raw keys are AES-GCM encrypted before entering D1; neither keys nor search queries are written to logs.
+The root Worker (`wrangler.jsonc` / `src/`) exposes an authenticated, rate-limited AnySearch endpoint to ZhiYuan Agents. Each stored AnySearch key is one independent account and one flat pool member. Raw keys are AES-GCM encrypted before entering D1; neither raw bearer tokens, decrypted keys, nor search queries are written to logs.
 
 ### Endpoints
 
 - `GET /health`
-- `POST /v1/search` — `Authorization: Bearer $AGENT_GATEWAY_TOKEN`
+- `POST /v1/search` — `Authorization: Bearer <token>`; accepts a valid `zhiyuan-community-auth` access token verified via the `AUTH_SERVICE` service binding (rate-limited per `userId` via `SEARCH_RATE_LIMITER`) or a legacy `AGENT_GATEWAY_TOKEN` / `AGENT_GATEWAY_TOKEN_PREVIOUS` static token (rate-limited per client IP for backward compatibility).
 - `POST /admin/keys` — `Authorization: Bearer $ADMIN_TOKEN`; JSON: `{ "label": "account-a", "key": "<YOUR_ANYSEARCH_KEY>", "max_concurrency": 2 }`
 - `GET /admin/keys` — returns metadata only
 - `PATCH /admin/keys/:id` — JSON: `{ "status": "active|cooldown|exhausted|disabled", "max_concurrency": 20 }`; concurrency can be increased to 50 per key.
@@ -100,9 +115,9 @@ Search accepts `query`, `max_results` (1-20), `tag`, `zone`, `language`, and `pa
 
 ### Production Setup
 
-1. Create the D1 database and configure its `database_id` in `wrangler.jsonc`.
-2. Set all three secrets using `wrangler secret put`: `POOL_ENCRYPTION_KEY` (base64-encoded 32 random bytes), `ADMIN_TOKEN`, and `AGENT_GATEWAY_TOKEN`.
-3. Apply migrations and deploy (`npm run deploy`). The configured custom domain is `search.rongxzyai.com`.
+1. Copy `wrangler.example.jsonc` (for self-hosting) or use `wrangler.jsonc`, create the D1 database, and configure its `database_id` (replacing `REPLACE_WITH_D1_DATABASE_ID`), `AUTH_SERVICE` service binding, and `SEARCH_RATE_LIMITER` binding.
+2. Set the required secrets using `wrangler secret put`: `POOL_ENCRYPTION_KEY` (base64-encoded 32 random bytes), `ADMIN_TOKEN`, and `AGENT_GATEWAY_TOKEN` (plus optional `AGENT_GATEWAY_TOKEN_PREVIOUS` during zero-downtime token rotation).
+3. Apply migrations and deploy (`npm run deploy`). The production custom domain is `search.rongxzyai.com`.
 4. Add each AnySearch key through `/admin/keys`; never commit real secrets, tokens, or API keys to this repository or any config file.
 
 `/v1/search` leases a key slot from D1, retries once only for an upstream 5xx/network failure, and marks keys disabled (401/403), exhausted (402), or temporarily cooled down (429). The Chat/Agent integration should invoke this endpoint only from the Electron main process or a server-side component—not from a renderer/browser bundle.

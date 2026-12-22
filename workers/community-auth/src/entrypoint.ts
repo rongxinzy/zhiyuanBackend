@@ -1,7 +1,7 @@
 import { WorkerEntrypoint } from 'cloudflare:workers';
 
 import handler from './index.ts';
-import { validateAccessToken } from './oauth.ts';
+import { resolveAuthPublicOrigin, validateAccessToken } from './oauth.ts';
 
 export default handler;
 
@@ -13,6 +13,7 @@ export class AuthService extends WorkerEntrypoint<Env> {
       this.env.SESSION_SIGNING_KEY,
       accessToken,
       Math.floor(Date.now() / 1000),
+      resolveAuthPublicOrigin(this.env.AUTH_PUBLIC_ORIGIN),
     );
     return identity
       ? { userId: identity.userId, expiresAt: identity.expiresAt, kind: identity.kind }

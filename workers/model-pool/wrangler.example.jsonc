@@ -1,0 +1,140 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "zhiyuan-model-pool",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-29",
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "model.example.com",
+      "custom_domain": true
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "services": [
+    {
+      "binding": "AUTH_SERVICE",
+      "service": "zhiyuan-community-auth",
+      "entrypoint": "AuthService"
+    }
+  ],
+  "vars": {
+    "ENVIRONMENT": "production"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "zhiyuan-model-pool",
+      "database_id": "REPLACE_WITH_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "kv_namespaces": [
+    {
+      "binding": "MODEL_CONFIG",
+      "id": "REPLACE_WITH_KV_NAMESPACE_ID"
+    }
+  ],
+  "durable_objects": {
+    "bindings": [
+      {
+        "name": "USER_QUOTA",
+        "class_name": "UserQuota"
+      },
+      {
+        "name": "PROVIDER_POOL",
+        "class_name": "ProviderPool"
+      }
+    ]
+  },
+  "migrations": [
+    {
+      "tag": "v1",
+      "new_sqlite_classes": ["UserQuota"]
+    },
+    {
+      "tag": "v2",
+      "new_sqlite_classes": ["ProviderPool"]
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  },
+  "secrets": {
+    "required": [
+      "AGENS_RELAY_TOKEN",
+      "AI_GATEWAY_TOKEN",
+      "MODEL_POOL_TEST_TOKEN",
+      "TOKENROUTER_API_KEY_1",
+      "TOKENROUTER_API_KEY_2",
+      "TOKENROUTER_API_KEY_3",
+      "TOKENROUTER_API_KEY_4",
+      "UPSTREAM_API_KEY"
+    ]
+  },
+  "env": {
+    "staging": {
+      "name": "zhiyuan-model-pool-staging",
+      "workers_dev": true,
+      "routes": [],
+      "ai": {
+        "binding": "AI"
+      },
+      "services": [
+        {
+          "binding": "AUTH_SERVICE",
+          "service": "zhiyuan-community-auth",
+          "entrypoint": "AuthService"
+        }
+      ],
+      "vars": {
+        "ENVIRONMENT": "staging"
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "zhiyuan-model-pool-staging",
+          "database_id": "REPLACE_WITH_STAGING_D1_DATABASE_ID",
+          "migrations_dir": "migrations"
+        }
+      ],
+      "kv_namespaces": [
+        {
+          "binding": "MODEL_CONFIG",
+          "id": "REPLACE_WITH_STAGING_KV_NAMESPACE_ID"
+        }
+      ],
+      "durable_objects": {
+        "bindings": [
+          {
+            "name": "USER_QUOTA",
+            "class_name": "UserQuota"
+          },
+          {
+            "name": "PROVIDER_POOL",
+            "class_name": "ProviderPool"
+          }
+        ]
+      },
+      "observability": {
+        "enabled": true,
+        "head_sampling_rate": 1
+      },
+      "secrets": {
+        "required": [
+          "AGENS_RELAY_TOKEN",
+          "AI_GATEWAY_TOKEN",
+          "MODEL_POOL_TEST_TOKEN",
+          "TOKENROUTER_API_KEY_1",
+          "TOKENROUTER_API_KEY_2",
+          "TOKENROUTER_API_KEY_3",
+          "TOKENROUTER_API_KEY_4",
+          "UPSTREAM_API_KEY"
+        ]
+      }
+    }
+  }
+}

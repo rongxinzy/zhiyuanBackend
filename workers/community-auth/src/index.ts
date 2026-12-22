@@ -10,6 +10,7 @@ import {
   exchangeAuthorizationCode,
   isAuthorizationRequestId,
   refreshTokens,
+  resolveAuthPublicOrigin,
   validateAuthorizationInput,
   validateAuthorizationRequest,
   type AuthorizationInput,
@@ -267,7 +268,7 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
     if (!validateAuthorizationInput(input)) return json({ error: 'invalid_authorization_request' }, 400);
     const requestId = await createAuthorizationRequest(env.AUTH_DB, input, Math.floor(Date.now() / 1000));
     const explicitLocale = normalizeLocale(rawInput?.locale) ?? normalizeLocale(url.searchParams.get('lang'));
-    const loginUrl = new URL('https://account.rongxzyai.com/login');
+    const loginUrl = new URL('/login', resolveAuthPublicOrigin(env.AUTH_PUBLIC_ORIGIN));
     loginUrl.searchParams.set('request', requestId);
     if (explicitLocale) loginUrl.searchParams.set('lang', localeQueryValue(explicitLocale));
     return json({ login_url: loginUrl.toString() }, 201);
@@ -280,6 +281,7 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
       env.SESSION_SIGNING_KEY,
       input,
       Math.floor(Date.now() / 1000),
+      resolveAuthPublicOrigin(env.AUTH_PUBLIC_ORIGIN),
     );
     return tokenSet ? json(tokenSet) : json({ error: 'invalid_grant' }, 400);
   }
@@ -291,6 +293,7 @@ async function handleFetch(request: Request, env: Env): Promise<Response> {
       env.SESSION_SIGNING_KEY,
       input,
       Math.floor(Date.now() / 1000),
+      resolveAuthPublicOrigin(env.AUTH_PUBLIC_ORIGIN),
     );
     return tokenSet ? json(tokenSet) : json({ error: 'invalid_grant' }, 400);
   }

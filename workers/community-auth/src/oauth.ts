@@ -6,7 +6,19 @@ const ACCESS_TOKEN_TTL_SECONDS = 15 * 60;
 const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 60 * 60;
 const DESKTOP_REDIRECT_URI = 'zhiyuan://auth/callback';
 const DESKTOP_AUDIENCE = 'zhiyuan-desktop';
-const ISSUER = 'https://account.rongxzyai.com';
+export const DEFAULT_AUTH_PUBLIC_ORIGIN = 'https://account.rongxzyai.com';
+
+export function resolveAuthPublicOrigin(origin?: string): string {
+  const candidate = typeof origin === 'string' ? origin.trim() : '';
+  if (!candidate) return DEFAULT_AUTH_PUBLIC_ORIGIN;
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return parsed.origin;
+  } catch {
+    // Fall back to the production default when the configured origin is malformed.
+  }
+  return DEFAULT_AUTH_PUBLIC_ORIGIN;
+}
 
 export const AuthIdentityKind = {
   Guest: 'guest',
@@ -109,6 +121,7 @@ export async function issueGuestAccessToken(
   signingKey: string,
   input: GuestTokenInput & { installation_id: string },
   now: number,
+  issuer: string = DEFAULT_AUTH_PUBLIC_ORIGIN,
 ): Promise<{ access_token: string; expires_in: number; token_type: 'Bearer' }> {
   return {
     access_token: await signAccessToken(
@@ -118,6 +131,7 @@ export async function issueGuestAccessToken(
         kind: AuthIdentityKind.Guest,
       },
       now,
+      issuer,
     ),
     expires_in: ACCESS_TOKEN_TTL_SECONDS,
     token_type: 'Bearer',
@@ -229,6 +243,7 @@ export async function exchangeAuthorizationCode(
   signingKey: string,
   input: TokenInput | null,
   now: number,
+  issuer: string = DEFAULT_AUTH_PUBLIC_ORIGIN,
 ): Promise<TokenSet | null> {
   if (
     !input ||
@@ -273,7 +288,7 @@ export async function exchangeAuthorizationCode(
   if (!used) return null;
   const user = await database.prepare('SELECT id, email_normalized FROM users WHERE id = ?').bind(used.user_id).first<UserRow>();
   if (!user) return null;
-  return issueTokens(database, pepper, signingKey, user, now);
+  return issueTokens(database, pepper, signingKey, user, now, issuer);
 }
 
 export async function refreshTokens(
@@ -282,6 +297,7 @@ export async function refreshTokens(
   signingKey: string,
   input: RefreshInput | null,
   now: number,
+  issuer: string = DEFAULT_AUTH_PUBLIC_ORIGIN,
 ): Promise<TokenSet | null> {
   if (!input || input.grant_type !== 'refresh_token' || !isString(input.refresh_token, 43, 128, /^[A-Za-z0-9_-]+$/u)) return null;
   const digest = await keyedDigest(pepper, 'refresh-token', input.refresh_token);
@@ -297,10 +313,17 @@ export async function refreshTokens(
   if (!revoked) return null;
   const user = await database.prepare('SELECT id, email_normalized FROM users WHERE id = ?').bind(revoked.user_id).first<UserRow>();
   if (!user) return null;
-  return issueTokens(database, pepper, signingKey, user, now);
+  return issueTokens(database, pepper, signingKey, user, now, issuer);
 }
 
-async function issueTokens(database: D1Database, pepper: string, signingKey: string, user: UserRow, now: number): Promise<TokenSet> {
+async function issueTokens(
+  database: D1Database,
+  pepper: string,
+  signingKey: string,
+  user: UserRow,
+  now: number,
+  issuer: string = DEFAULT_AUTH_PUBLIC_ORIGIN,
+): Promise<TokenSet> {
   const refreshToken = randomBase64Url(32);
   const refreshDigest = await keyedDigest(pepper, 'refresh-token', refreshToken);
   const refreshId = generateChallengeId();
@@ -313,6 +336,7 @@ async function issueTokens(database: D1Database, pepper: string, signingKey: str
       signingKey,
       { id: user.id, email: user.email_normalized, kind: AuthIdentityKind.User },
       now,
+      issuer,
     ),
     refresh_token: refreshToken,
     token_type: 'Bearer',
@@ -325,12 +349,14 @@ async function signAccessToken(
   signingKey: string,
   identity: { id: string; email?: string; kind: AuthIdentityKind },
   now: number,
+  issuer: string = DEFAULT_AUTH_PUBLIC_ORIGIN,
 ): Promise<string> {
+  const resolvedIssuer = resolveAuthPublicOrigin(issuer);
   const header = toBase64Url(new TextEncoder().encode(JSON.stringify({ alg: 'HS256', typ: 'JWT' })));
   const payload = toBase64Url(
     new TextEncoder().encode(
       JSON.stringify({
-        iss: ISSUER,
+        iss: resolvedIssuer,
         aud: DESKTOP_AUDIENCE,
         sub: identity.id,
         ...(identity.email ? { email: identity.email } : {}),
@@ -357,10 +383,12 @@ export async function validateAccessToken(
   signingKey: string,
   accessToken: string,
   now: number,
+  expectedIssuer: string = DEFAULT_AUTH_PUBLIC_ORIGIN,
 ): Promise<AccessTokenIdentity | null> {
   if (accessToken.length > 4_096) return null;
   const parts = accessToken.split('.');
   if (parts.length !== 3) return null;
+  const resolvedIssuer = resolveAuthPublicOrigin(expectedIssuer);
 
   try {
     const header = decodeBase64UrlJson(parts[0]);
@@ -386,7 +414,7 @@ export async function validateAccessToken(
       claims.email === undefined;
 
     if (
-      claims.iss !== ISSUER ||
+      claims.iss !== resolvedIssuer ||
       claims.aud !== DESKTOP_AUDIENCE ||
       (!validUserIdentity && !validGuestIdentity) ||
       typeof claims.iat !== 'number' ||
