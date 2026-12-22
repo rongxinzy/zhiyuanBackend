@@ -44,8 +44,155 @@ describe('community auth Worker', () => {
       {} as ExecutionContext,
     );
     assert.equal(response.status, 200);
-    assert.match(await response.text(), /cf-turnstile/u);
+    const html = await response.text();
+    assert.match(html, /cf-turnstile/u);
+    assert.match(html, /<html lang="zh-CN">/u);
     assert.match(response.headers.get('content-security-policy') ?? '', /challenges\.cloudflare\.com/u);
+    assert.equal(response.headers.get('vary'), 'Accept-Language');
+  });
+
+  it('serves the English login page for ?lang=en and Accept-Language: en-US,en;q=0.9', async () => {
+    const queryResponse = await worker.fetch(
+      new Request('https://account.example/login?lang=en&state=keepme', {
+        headers: { 'accept-language': 'zh-CN,zh;q=0.9' },
+      }),
+      { TURNSTILE_SITEKEY: 'sitekey' } as Env,
+      {} as ExecutionContext,
+    );
+    assert.equal(queryResponse.status, 200);
+    const queryHtml = await queryResponse.text();
+    assert.match(queryHtml, /<html lang="en">/u);
+    assert.match(queryHtml, /Sign in to Zhiyuan/u);
+    assert.match(queryHtml, /href="\/login\?lang=zh&amp;state=keepme"/u);
+    assert.match(queryHtml, /href="\/login\?lang=en&amp;state=keepme"/u);
+
+    const headerResponse = await worker.fetch(
+      new Request('https://account.example/login', {
+        headers: { 'accept-language': 'en-US,en;q=0.9' },
+      }),
+      { TURNSTILE_SITEKEY: 'sitekey' } as Env,
+      {} as ExecutionContext,
+    );
+    assert.equal(headerResponse.status, 200);
+    const headerHtml = await headerResponse.text();
+    assert.match(headerHtml, /<html lang="en">/u);
+    assert.match(headerHtml, /Send verification code/u);
+
+    const zhHeaderResponse = await worker.fetch(
+      new Request('https://account.example/login', {
+        headers: { 'accept-language': 'zh-CN' },
+      }),
+      { TURNSTILE_SITEKEY: 'sitekey' } as Env,
+      {} as ExecutionContext,
+    );
+    assert.equal(zhHeaderResponse.status, 200);
+    const zhHtml = await zhHeaderResponse.text();
+    assert.match(zhHtml, /<html lang="zh-CN">/u);
+    assert.match(zhHtml, /发送验证码/u);
+  });
+
+  it('renders localized expired authorization request message on /login', async () => {
+    const expiredDb = {
+      prepare: () => ({
+        bind: () => ({
+          first: async () => null,
+        }),
+      }),
+    } as unknown as D1Database;
+
+    const response = await worker.fetch(
+      new Request('https://account.example/login?request=11111111-1111-1111-1111-111111111111&lang=en'),
+      { AUTH_DB: expiredDb, TURNSTILE_SITEKEY: 'sitekey' } as Env,
+      {} as ExecutionContext,
+    );
+    assert.equal(response.status, 200);
+    const html = await response.text();
+    assert.match(html, /<html lang="en">/u);
+    assert.match(html, /This sign-in request has expired\./u);
+  });
+
+  it('sends localized English or Chinese OTP emails based on body locale or Accept-Language', async () => {
+    const capturedEmails: Array<{ subject: string; text: string; html: string }> = [];
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+      const target = String(input);
+      if (target === 'https://challenges.cloudflare.com/turnstile/v0/siteverify') {
+        return Response.json({
+          success: true,
+          hostname: 'account.example',
+          action: 'login-email-challenge',
+        });
+      }
+      if (target === 'https://api.resend.com/emails') {
+        capturedEmails.push(JSON.parse(String(init?.body)) as { subject: string; text: string; html: string });
+        return Response.json({ id: 'resend_msg_1' });
+      }
+      throw new Error(`Unexpected fetch to ${target}`);
+    }) as typeof fetch;
+
+    const mockEnv = {
+      AUTH_DB: {
+        prepare: () => ({
+          bind: () => ({
+            first: async () => ({ id: 'challenge-1' }),
+            run: async () => ({ success: true }),
+          }),
+        }),
+      },
+      IP_RATE_LIMITER: { limit: async () => ({ success: true }) },
+      EMAIL_RATE_LIMITER: { limit: async () => ({ success: true }) },
+      TURNSTILE_SECRET_KEY: 'turnstile-secret',
+      TURNSTILE_EXPECTED_HOSTNAME: 'account.example',
+      TURNSTILE_EXPECTED_ACTION: 'login-email-challenge',
+      OTP_PEPPER: 'pepper-secret',
+      RESEND_API_KEY: 'resend-key',
+      LOGIN_EMAIL_FROM: '知远 <login@auth.rongxzyai.com>',
+    } as unknown as Env;
+
+    try {
+      const enResponse = await worker.fetch(
+        new Request('https://account.example/v1/auth/email/challenges', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'accept-language': 'zh-CN',
+          },
+          body: JSON.stringify({
+            email: 'user@example.com',
+            turnstile_token: 'valid-token',
+            locale: 'en',
+          }),
+        }),
+        mockEnv,
+        {} as ExecutionContext,
+      );
+      assert.equal(enResponse.status, 202);
+      assert.equal(capturedEmails.length, 1);
+      assert.equal(capturedEmails[0].subject, 'Your Zhiyuan verification code');
+      assert.match(capturedEmails[0].text, /Your Zhiyuan verification code is:/u);
+
+      const zhResponse = await worker.fetch(
+        new Request('https://account.example/v1/auth/email/challenges', {
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'accept-language': 'zh-CN',
+          },
+          body: JSON.stringify({
+            email: 'user@example.com',
+            turnstile_token: 'valid-token',
+          }),
+        }),
+        mockEnv,
+        {} as ExecutionContext,
+      );
+      assert.equal(zhResponse.status, 202);
+      assert.equal(capturedEmails.length, 2);
+      assert.equal(capturedEmails[1].subject, '你的知远登录验证码');
+      assert.match(capturedEmails[1].text, /你的知远登录验证码是：/u);
+    } finally {
+      globalThis.fetch = originalFetch;
+    }
   });
 
   it('does not expose unsupported routes', async () => {

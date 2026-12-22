@@ -24,6 +24,31 @@ describe('Resend integration', () => {
     assert.match(String(capturedInit?.body), /012345/u);
   });
 
+  it('builds Chinese OTP emails by default and for zh-CN', () => {
+    const defaultEmail = buildLoginEmail('知远 <login@example.com>', 'user@example.com', '654321');
+    const zhEmail = buildLoginEmail('知远 <login@example.com>', 'user@example.com', '654321', 'zh-CN');
+
+    assert.deepEqual(defaultEmail, zhEmail);
+    assert.equal(zhEmail.subject, '你的知远登录验证码');
+    assert.match(zhEmail.text, /你的知远登录验证码是：654321/u);
+    assert.match(zhEmail.html, /你的知远登录验证码是：/u);
+    assert.match(zhEmail.html, /654321/u);
+  });
+
+  it('builds English OTP emails when locale is en', () => {
+    const enEmail = buildLoginEmail('知远 <login@example.com>', 'user@example.com', '987654', 'en');
+
+    assert.equal(enEmail.from, '知远 <login@example.com>');
+    assert.equal(enEmail.to, 'user@example.com');
+    assert.equal(enEmail.subject, 'Your Zhiyuan verification code');
+    assert.match(enEmail.text, /Your Zhiyuan verification code is: 987654/u);
+    assert.match(enEmail.text, /expires in 10 minutes/u);
+    assert.match(enEmail.html, /Your Zhiyuan verification code is:/u);
+    assert.match(enEmail.html, /987654/u);
+    assert.match(enEmail.html, /expires in 10 minutes/u);
+    assert.doesNotMatch(enEmail.subject + enEmail.text + enEmail.html, /知远/u);
+  });
+
   it('marks transport failures as potentially delivered', async () => {
     const fetcher: typeof fetch = async () => {
       throw new Error('network unavailable');
