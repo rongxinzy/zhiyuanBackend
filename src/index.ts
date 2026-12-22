@@ -1,8 +1,25 @@
+export interface AuthIdentity {
+  userId: string;
+  expiresAt: number;
+  kind: "guest" | "user";
+}
+
+export interface AuthServiceBinding {
+  authenticate(accessToken: string): Promise<AuthIdentity | null>;
+}
+
+export interface RateLimiterBinding {
+  limit(options: { key: string }): Promise<{ success: boolean }>;
+}
+
 export interface Env {
   DB: D1Database;
   ADMIN_TOKEN: string;
-  AGENT_GATEWAY_TOKEN: string;
+  AGENT_GATEWAY_TOKEN?: string;
+  AGENT_GATEWAY_TOKEN_PREVIOUS?: string;
   POOL_ENCRYPTION_KEY: string;
+  AUTH_SERVICE?: AuthServiceBinding;
+  SEARCH_RATE_LIMITER?: RateLimiterBinding;
 }
 
 type Json = Record<string, unknown>;
@@ -18,8 +35,8 @@ const LEASE_MS = 30_000;
 const UPSTREAM_TIMEOUT_MS = 20_000;
 const jsonHeaders = { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" };
 
-function response(body: Json, status = 200): Response {
-  return new Response(JSON.stringify(body), { status, headers: jsonHeaders });
+function response(body: Json, status = 200, extraHeaders?: HeadersInit): Response {
+  return new Response(JSON.stringify(body), { status, headers: { ...jsonHeaders, ...extraHeaders } });
 }
 
 function requestId(): string { return crypto.randomUUID(); }
@@ -36,17 +53,54 @@ function fromB64(value: string): Uint8Array {
 async function sha256(value: string): Promise<string> {
   return b64(new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(value))));
 }
-async function sameToken(supplied: string | null, expected: string): Promise<boolean> {
-  if (!supplied) return false;
+async function sameToken(supplied: string | null, expected: string | undefined): Promise<boolean> {
+  if (!supplied || !expected) return false;
   const [left, right] = await Promise.all([sha256(supplied), sha256(expected)]);
   if (left.length !== right.length) return false;
   let difference = 0;
   for (let i = 0; i < left.length; i++) difference |= left.charCodeAt(i) ^ right.charCodeAt(i);
   return difference === 0;
 }
-async function requireToken(request: Request, expected: string): Promise<boolean> {
+function bearerToken(request: Request): string | null {
   const header = request.headers.get("authorization");
-  return sameToken(header?.startsWith("Bearer ") ? header.slice(7) : null, expected);
+  if (!header?.startsWith("Bearer ")) return null;
+  const token = header.slice(7);
+  return token.length > 0 ? token : null;
+}
+async function requireToken(request: Request, expected: string | undefined): Promise<boolean> {
+  return sameToken(bearerToken(request), expected);
+}
+function clientIp(request: Request): string {
+  const ip = request.headers.get("cf-connecting-ip")?.trim();
+  return ip && ip.length > 0 ? ip : "unknown";
+}
+type SearchAuthResult =
+  | { ok: true; rateLimitKey: string }
+  | { ok: false; response: Response };
+async function authenticateSearch(request: Request, env: Env, id: string): Promise<SearchAuthResult> {
+  const token = bearerToken(request);
+  if (!token) {
+    return { ok: false, response: response({ error: { code: "unauthorized", message: "Authentication required" }, request_id: id }, 401) };
+  }
+  const [matchesCurrent, matchesPrevious] = await Promise.all([
+    sameToken(token, env.AGENT_GATEWAY_TOKEN),
+    sameToken(token, env.AGENT_GATEWAY_TOKEN_PREVIOUS),
+  ]);
+  if (matchesCurrent || matchesPrevious) {
+    return { ok: true, rateLimitKey: `ip:${clientIp(request)}` };
+  }
+  if (env.AUTH_SERVICE) {
+    try {
+      const identity = await env.AUTH_SERVICE.authenticate(token);
+      if (identity && typeof identity.userId === "string" && identity.userId.length > 0) {
+        return { ok: true, rateLimitKey: `user:${identity.userId}` };
+      }
+    } catch (error) {
+      log("anysearch.auth_service_error", { request_id: id, error: error instanceof Error ? error.name : "unknown" });
+      return { ok: false, response: response({ error: { code: "auth_unavailable", message: "Authentication service is temporarily unavailable" }, request_id: id }, 503) };
+    }
+  }
+  return { ok: false, response: response({ error: { code: "unauthorized", message: "Authentication required" }, request_id: id }, 401) };
 }
 async function encryptionKey(secret: string): Promise<CryptoKey> {
   const material = fromB64(secret);
@@ -116,7 +170,18 @@ async function upstreamSearch(env: Env, key: KeyRow, payload: Json): Promise<Res
   return fetch(ANYSEARCH_URL, { method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json" }, body: JSON.stringify(payload), signal: abort });
 }
 async function handleSearch(request: Request, env: Env, id: string): Promise<Response> {
-  if (!(await requireToken(request, env.AGENT_GATEWAY_TOKEN))) return response({ error: { code: "unauthorized", message: "Agent authentication required" }, request_id: id }, 401);
+  const auth = await authenticateSearch(request, env, id);
+  if (!auth.ok) return auth.response;
+  if (env.SEARCH_RATE_LIMITER) {
+    const rateLimit = await env.SEARCH_RATE_LIMITER.limit({ key: auth.rateLimitKey });
+    if (!rateLimit.success) {
+      return response(
+        { error: { code: "rate_limited", message: "Too many search requests" }, request_id: id },
+        429,
+        { "retry-after": "60" },
+      );
+    }
+  }
   const body = await bodyOf(request); const input = body && getSearchInput(body);
   if (!input) return response({ error: { code: "invalid_request", message: "query is required (1-500 chars); max_results must be 1-20" }, request_id: id }, 400);
   for (let attempt = 0; attempt < 2; attempt++) {

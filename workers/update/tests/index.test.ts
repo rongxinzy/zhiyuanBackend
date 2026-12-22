@@ -117,6 +117,32 @@ describe('update Worker dual protocol', () => {
     );
   });
 
+  it('supports custom DOWNLOADS_ORIGIN overrides and falls back to the production default', async () => {
+    const { env } = environment({});
+    const customEnv = { ...env, DOWNLOADS_ORIGIN: 'https://downloads.selfhosted.example/' } as unknown as Env;
+    const malformedEnv = { ...env, DOWNLOADS_ORIGIN: 'not-a-url' } as unknown as Env;
+
+    const customResponse = await fetchUpdate(
+      'https://updates.example/v2/electron/releases/2026.8.5-build.4/win32/x64/lite/zhiyuan.exe',
+      customEnv,
+    );
+    const fallbackResponse = await fetchUpdate(
+      'https://updates.example/v2/electron/releases/2026.8.5-build.4/win32/x64/lite/zhiyuan.exe',
+      malformedEnv,
+    );
+
+    assert.equal(customResponse.status, 307);
+    assert.equal(
+      customResponse.headers.get('location'),
+      'https://downloads.selfhosted.example/releases/2026.8.5-build.4/win32-x64-lite/zhiyuan.exe',
+    );
+    assert.equal(fallbackResponse.status, 307);
+    assert.equal(
+      fallbackResponse.headers.get('location'),
+      'https://downloads.rongxzyai.com/releases/2026.8.5-build.4/win32-x64-lite/zhiyuan.exe',
+    );
+  });
+
   it('rejects unsafe generation, traversal, and double-encoded artifact paths', async () => {
     const unsafePointer = environment({
       'channels/stable-pointer.json': JSON.stringify({ schemaVersion: 1, generation: '../previous' }),

@@ -99,4 +99,25 @@ describe('access token validation', () => {
     const valid = await token();
     assert.equal(await validateAccessToken(SIGNING_KEY, `${valid.slice(0, -1)}x`, NOW), null);
   });
+
+  it('supports custom AUTH_PUBLIC_ORIGIN issuer overrides and rejects mismatched issuers', async () => {
+    const customOrigin = 'https://auth.selfhosted.example/';
+    const installationId = 'a3fa9f42-9720-4716-b85d-8e4d8ae07a82';
+    const customToken = await issueGuestAccessToken(
+      SIGNING_KEY,
+      { installation_id: installationId },
+      NOW,
+      customOrigin,
+    );
+
+    assert.deepEqual(
+      await validateAccessToken(SIGNING_KEY, customToken.access_token, NOW + 1, 'https://auth.selfhosted.example'),
+      {
+        userId: `guest:${installationId}`,
+        expiresAt: NOW + 15 * 60,
+        kind: AuthIdentityKind.Guest,
+      },
+    );
+    assert.equal(await validateAccessToken(SIGNING_KEY, customToken.access_token, NOW + 1), null);
+  });
 });

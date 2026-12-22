@@ -234,4 +234,49 @@ describe('community auth Worker', () => {
       assert.ok((payload.error?.message as string).length > 0);
     }
   });
+
+  it('uses AUTH_PUBLIC_ORIGIN for POST /v1/auth/authorize login_url and falls back to production default', async () => {
+    const authDb = {
+      prepare: () => ({
+        bind: () => ({
+          run: async () => ({ success: true }),
+        }),
+      }),
+    } as unknown as D1Database;
+    const body = JSON.stringify({
+      redirect_uri: 'zhiyuan://auth/callback',
+      state: 'x'.repeat(43),
+      code_challenge: 'a'.repeat(43),
+      code_challenge_method: 'S256',
+    });
+
+    const customResponse = await worker.fetch(
+      new Request('https://auth.selfhosted.example/v1/auth/authorize', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      }),
+      {
+        AUTH_DB: authDb,
+        AUTH_PUBLIC_ORIGIN: 'https://auth.selfhosted.example/',
+      } as unknown as Env,
+      {} as ExecutionContext,
+    );
+    assert.equal(customResponse.status, 201);
+    const customPayload = (await customResponse.json()) as { login_url: string };
+    assert.match(customPayload.login_url, /^https:\/\/auth\.selfhosted\.example\/login\?request=/u);
+
+    const defaultResponse = await worker.fetch(
+      new Request('https://account.rongxzyai.com/v1/auth/authorize', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body,
+      }),
+      { AUTH_DB: authDb } as unknown as Env,
+      {} as ExecutionContext,
+    );
+    assert.equal(defaultResponse.status, 201);
+    const defaultPayload = (await defaultResponse.json()) as { login_url: string };
+    assert.match(defaultPayload.login_url, /^https:\/\/account\.rongxzyai\.com\/login\?request=/u);
+  });
 });

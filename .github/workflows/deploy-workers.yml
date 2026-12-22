@@ -52,6 +52,7 @@ jobs:
       - name: Generate Worker types
         run: |
           npm run types
+          npm run types:update
           npm run types:catalog
           npm run types:model-pool
           npm run types:community-auth
@@ -92,7 +93,8 @@ jobs:
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE }}
-          accountId: 9ac9f96b683fc7350c779e5e8e082513
+          # Configure CLOUDFLARE_ACCOUNT_ID as a repository secret or variable (optional when apiToken is scoped to a single account).
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: 4.120.0
           command: d1 migrations apply zhiyuan-model-pool --remote --env= --config workers/model-pool/wrangler.jsonc
 
@@ -100,7 +102,8 @@ jobs:
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE }}
-          accountId: 9ac9f96b683fc7350c779e5e8e082513
+          # Configure CLOUDFLARE_ACCOUNT_ID as a repository secret or variable (optional when apiToken is scoped to a single account).
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: 4.120.0
           command: deploy --config ${{ matrix.config }}
 
@@ -154,6 +157,7 @@ jobs:
         uses: cloudflare/wrangler-action@v4
         with:
           apiToken: ${{ secrets.CLOUDFLARE }}
-          accountId: 9ac9f96b683fc7350c779e5e8e082513
+          # Configure CLOUDFLARE_ACCOUNT_ID as a repository secret or variable (optional when apiToken is scoped to a single account).
+          accountId: ${{ secrets.CLOUDFLARE_ACCOUNT_ID || vars.CLOUDFLARE_ACCOUNT_ID }}
           wranglerVersion: 4.120.0
           command: deploy --config workers/model-catalog/wrangler.feed.jsonc

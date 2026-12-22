@@ -1,0 +1,32 @@
+{
+  "$schema": "../../node_modules/wrangler/config-schema.json",
+  "name": "zhiyuan-update-service",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-07-28",
+  "workers_dev": false,
+  "routes": [
+    {
+      "pattern": "updates.example.com",
+      "custom_domain": true
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "RELEASES",
+      "bucket_name": "replace-with-r2-bucket-name"
+    }
+  ],
+  "analytics_engine_datasets": [
+    {
+      "binding": "TELEMETRY",
+      "dataset": "zhiyuan_telemetry"
+    }
+  ],
+  "vars": {
+    "DOWNLOADS_ORIGIN": "https://downloads.example.com"
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1
+  }
+}
