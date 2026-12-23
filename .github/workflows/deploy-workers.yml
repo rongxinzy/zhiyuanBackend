@@ -1,6 +1,10 @@
 name: Deploy Cloudflare Workers
 
 on:
+  # Handles direct human/PAT pushes to main. PRs merged by .github/workflows/auto-merge.yml
+  # use GITHUB_TOKEN (which suppresses on: push), so auto-merge.yml dispatches this workflow
+  # via workflow_dispatch on main when deployable paths change. Keep on.push.paths in sync
+  # with is_deployable_path in .github/workflows/auto-merge.yml.
   push:
     branches:
       - main

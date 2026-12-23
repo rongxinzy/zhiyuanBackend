@@ -16,6 +16,8 @@ on:
 permissions:
   contents: write
   pull-requests: write
+  # Required to dispatch deploy-workers.yml via workflow_dispatch after GITHUB_TOKEN merges.
+  actions: write
   checks: read
   statuses: read
 
@@ -62,6 +64,8 @@ jobs:
             exit 0
           fi
 
+          PR_BASE_REF=""
+
           verify_pr_eligible() {
             local pr_json state draft head_repo current_sha mergeable
             pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
@@ -70,6 +74,7 @@ jobs:
             head_repo=$(jq -r '.head.repo.full_name // ""' <<<"$pr_json")
             current_sha=$(jq -r '.head.sha' <<<"$pr_json")
             mergeable=$(jq -r 'if .mergeable == null then "unknown" else (.mergeable | tostring) end' <<<"$pr_json")
+            PR_BASE_REF=$(jq -r '.base.ref // ""' <<<"$pr_json")
 
             if [[ "$state" != "open" ]]; then
               echo "PR #${PR_NUMBER} is no longer open (state=${state}); skipping."
@@ -188,3 +193,47 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --squash \
             --match-head-commit "$HEAD_SHA"
+
+          # Commits created with GITHUB_TOKEN suppress downstream on: push workflows,
+          # so dispatch deploy-workers.yml explicitly via workflow_dispatch (which is exempt)
+          # when a PR targeting main touches any deployable path.
+          if [[ "$PR_BASE_REF" != "main" ]]; then
+            echo "PR #${PR_NUMBER} targeted '${PR_BASE_REF}' (not main); skipping deploy-workers.yml dispatch."
+            exit 0
+          fi
+
+          # Keep in sync with .github/workflows/deploy-workers.yml on.push.paths
+          # (plus .github/workflows/auto-merge.yml so changes to this trigger self-verify).
+          is_deployable_path() {
+            case "$1" in
+              src/*|migrations/*|workers/*|wrangler.jsonc|package.json|package-lock.json|.github/workflows/deploy-workers.yml|.github/workflows/auto-merge.yml)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          changed_files=$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+              --jq '.[] | .filename, (.previous_filename // empty)'
+          )
+
+          deployable_match=""
+          while IFS= read -r file; do
+            [[ -z "$file" ]] && continue
+            if is_deployable_path "$file"; then
+              deployable_match="$file"
+              break
+            fi
+          done <<<"$changed_files"
+
+          if [[ -n "$deployable_match" ]]; then
+            echo "PR #${PR_NUMBER} merged into main and modified deployable path (${deployable_match}); dispatching deploy-workers.yml."
+            gh workflow run deploy-workers.yml \
+              --repo "$GITHUB_REPOSITORY" \
+              --ref main
+          else
+            echo "PR #${PR_NUMBER} merged into main without deployable path changes; skipping deploy-workers.yml dispatch."
+          fi
