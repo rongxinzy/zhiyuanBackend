@@ -99,6 +99,53 @@ jobs:
             return 0
           }
 
+          # Keep in sync with .github/workflows/deploy-workers.yml on.push.paths
+          # (plus .github/workflows/auto-merge.yml so changes to this trigger self-verify).
+          is_deployable_path() {
+            case "$1" in
+              src/*|migrations/*|workers/*|wrangler.jsonc|package.json|package-lock.json|.github/workflows/deploy-workers.yml|.github/workflows/auto-merge.yml)
+                return 0
+                ;;
+              *)
+                return 1
+                ;;
+            esac
+          }
+
+          # Commits created with GITHUB_TOKEN suppress downstream on: push workflows,
+          # so dispatch deploy-workers.yml explicitly via workflow_dispatch (which is exempt)
+          # when a PR targeting main touches any deployable path.
+          dispatch_deploy_if_needed() {
+            if [[ "$PR_BASE_REF" != "main" ]]; then
+              echo "PR #${PR_NUMBER} targeted '${PR_BASE_REF}' (not main); skipping deploy-workers.yml dispatch."
+              return 0
+            fi
+
+            local changed_files deployable_match file
+            changed_files=$(
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
+                --jq '.[] | .filename, (.previous_filename // empty)'
+            )
+
+            deployable_match=""
+            while IFS= read -r file; do
+              [[ -z "$file" ]] && continue
+              if is_deployable_path "$file"; then
+                deployable_match="$file"
+                break
+              fi
+            done <<<"$changed_files"
+
+            if [[ -n "$deployable_match" ]]; then
+              echo "PR #${PR_NUMBER} merged into main and modified deployable path (${deployable_match}); dispatching deploy-workers.yml."
+              gh workflow run deploy-workers.yml \
+                --repo "$GITHUB_REPOSITORY" \
+                --ref main
+            else
+              echo "PR #${PR_NUMBER} merged into main without deployable path changes; skipping deploy-workers.yml dispatch."
+            fi
+          }
+
           if ! verify_pr_eligible; then
             exit 0
           fi
@@ -117,6 +164,46 @@ jobs:
 
           if [[ "$auto_status" -eq 0 ]]; then
             echo "$auto_output"
+
+            max_auto_attempts=40
+            auto_attempt=0
+            while (( auto_attempt < max_auto_attempts )); do
+              auto_attempt=$((auto_attempt + 1))
+
+              pr_json=$(gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}")
+              pr_state=$(jq -r '.state // ""' <<<"$pr_json")
+              pr_merged=$(jq -r 'if .merged == true then "true" else "false" end' <<<"$pr_json")
+              pr_merged_by=$(jq -r '.merged_by.login // ""' <<<"$pr_json")
+              pr_auto_merge=$(jq -r 'if .auto_merge == null then "null" else "enabled" end' <<<"$pr_json")
+              PR_BASE_REF=$(jq -r '.base.ref // ""' <<<"$pr_json")
+
+              if [[ "$pr_merged" == "true" ]]; then
+                if [[ -z "$pr_merged_by" || "$pr_merged_by" == "github-actions[bot]" ]]; then
+                  dispatch_deploy_if_needed
+                else
+                  echo "PR #${PR_NUMBER} was merged by ${pr_merged_by} (not github-actions[bot]); relying on on: push trigger."
+                fi
+                exit 0
+              fi
+
+              if [[ "$pr_state" != "open" ]]; then
+                echo "PR #${PR_NUMBER} is no longer open (state=${pr_state}, merged=false); skipping deploy-workers.yml dispatch."
+                exit 0
+              fi
+
+              if [[ "$pr_auto_merge" == "null" ]]; then
+                echo "PR #${PR_NUMBER} auto-merge is no longer enabled; skipping deploy-workers.yml dispatch."
+                exit 0
+              fi
+
+              if (( auto_attempt == max_auto_attempts )); then
+                echo "PR #${PR_NUMBER} is still open waiting for auto-merge after ${max_auto_attempts} polls; exiting."
+                exit 0
+              fi
+
+              echo "Waiting for GitHub auto-merge to complete for PR #${PR_NUMBER} (${auto_attempt}/${max_auto_attempts})..."
+              sleep 15
+            done
             exit 0
           fi
 
@@ -194,46 +281,4 @@ jobs:
             --squash \
             --match-head-commit "$HEAD_SHA"
 
-          # Commits created with GITHUB_TOKEN suppress downstream on: push workflows,
-          # so dispatch deploy-workers.yml explicitly via workflow_dispatch (which is exempt)
-          # when a PR targeting main touches any deployable path.
-          if [[ "$PR_BASE_REF" != "main" ]]; then
-            echo "PR #${PR_NUMBER} targeted '${PR_BASE_REF}' (not main); skipping deploy-workers.yml dispatch."
-            exit 0
-          fi
-
-          # Keep in sync with .github/workflows/deploy-workers.yml on.push.paths
-          # (plus .github/workflows/auto-merge.yml so changes to this trigger self-verify).
-          is_deployable_path() {
-            case "$1" in
-              src/*|migrations/*|workers/*|wrangler.jsonc|package.json|package-lock.json|.github/workflows/deploy-workers.yml|.github/workflows/auto-merge.yml)
-                return 0
-                ;;
-              *)
-                return 1
-                ;;
-            esac
-          }
-
-          changed_files=$(
-            gh api --paginate "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" \
-              --jq '.[] | .filename, (.previous_filename // empty)'
-          )
-
-          deployable_match=""
-          while IFS= read -r file; do
-            [[ -z "$file" ]] && continue
-            if is_deployable_path "$file"; then
-              deployable_match="$file"
-              break
-            fi
-          done <<<"$changed_files"
-
-          if [[ -n "$deployable_match" ]]; then
-            echo "PR #${PR_NUMBER} merged into main and modified deployable path (${deployable_match}); dispatching deploy-workers.yml."
-            gh workflow run deploy-workers.yml \
-              --repo "$GITHUB_REPOSITORY" \
-              --ref main
-          else
-            echo "PR #${PR_NUMBER} merged into main without deployable path changes; skipping deploy-workers.yml dispatch."
-          fi
+          dispatch_deploy_if_needed
